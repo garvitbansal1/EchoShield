@@ -14,22 +14,22 @@ def classify_threat(
     tactics_detected: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Combine deepfake detection and conversational scam tactics into a unified threat classification.
-    
+    Combine verified deepfake detection and conversational scam tactics into a threat assessment.
+
     Principles:
-    1. Scam urgency/coercion is the primary threat vector. A human scammer is just as dangerous
-       as an AI scammer; a real human voice must never dilute a severe scam score.
-    2. Deepfake detection is evaluated only when backed by a verified model. Unverified or
-       unavailable deepfake models are isolated and never drag down threat scores.
-    3. When deepfake is verified:
-       - AI voice + scam tactics escalates to a CRITICAL threat (sophisticated synthetic attack).
-       - AI voice without scam tactics indicates automated IVR/assistant (capped at MEDIUM).
-       - Human voice + scam tactics maintains the full severity of the scam tactics.
+    1. Scam urgency/coercion is evaluated independently (`scam_language_score`).
+    2. Voice authenticity is evaluated ONLY when `deepfake_verified` is True.
+       An unverified or missing deepfake model is strictly isolated so it never
+       inflates or dilutes the overall threat score.
+    3. When deepfake detection is verified:
+       - Verified AI voice + scam tactics escalates to CRITICAL.
+       - Verified AI voice without scam tactics indicates automated IVR/TTS (capped at MEDIUM).
+       - Verified natural human voice preserves the full scam-language score.
     """
     factors: List[str] = []
 
-    # 1. Evaluate Scam Intent
-    scam_score = max(0.0, min(urgency_score, 1.0))
+    # 1. Evaluate Scam-Language Detection independently
+    scam_score = round(max(0.0, min(float(urgency_score), 1.0)), 4)
     if tactics_detected:
         factors.append(f"Scam tactics identified ({len(tactics_detected)}): {', '.join(tactics_detected)}")
     elif urgency_detected or scam_score >= 0.40:
@@ -37,33 +37,36 @@ def classify_threat(
     else:
         factors.append("No predatory scam tactics or coercion identified in transcript")
 
-    # 2. Evaluate Voice Authenticity / Deepfake Risk
+    # 2. Evaluate Voice Authenticity independently (only if verified)
     if not deepfake_verified:
-        # Deepfake model is unverified / unavailable: isolate from calculation
+        # Unverified model: isolate completely from threat calculation
+        voice_status = "unverified"
+        voice_score: Optional[float] = None
         combined = scam_score
         factors.append("Voice authenticity: unverified (deepfake detector checkpoint not loaded)")
     else:
-        # Deepfake model is verified
+        voice_status = "verified"
+        voice_score = round(max(0.0, min(float(deepfake_confidence), 1.0)), 4)
         if is_deepfake and urgency_detected:
             # Synthetic voice combined with scam tactics = severe multi-vector attack
             combined = min(max(scam_score, 0.75) + 0.20, 1.0)
             factors.append(
-                f"Escalation: Verified synthetic/deepfake voice ({deepfake_confidence:.2f}) "
+                f"Escalation: Verified synthetic/deepfake voice ({voice_score:.2f}) "
                 "used in conjunction with predatory scam tactics"
             )
         elif is_deepfake and not urgency_detected:
             # Synthetic voice in benign context (automated notification, IVR, TTS)
-            combined = min(deepfake_confidence * 0.40, 0.45)
+            combined = min(voice_score * 0.40, 0.45)
             factors.append(
-                f"Synthetic voice detected ({deepfake_confidence:.2f}) without scam tactics "
+                f"Synthetic voice detected ({voice_score:.2f}) without scam tactics "
                 "(likely automated IVR / voice assistant)"
             )
         else:
             # Verified natural human voice: does not reduce human scammer risk
             combined = scam_score
-            factors.append(f"Voice authenticity verified: natural speech (synthetic prob: {deepfake_confidence:.2f})")
+            factors.append(f"Voice authenticity verified: natural speech (synthetic prob: {voice_score:.2f})")
 
-    # 3. Determine Threat Level & Alerting Thresholds
+    # 3. Determine Overall Scam Threat Level & Alerting Thresholds
     combined = round(max(0.0, min(combined, 1.0)), 4)
 
     if combined >= 0.80:
@@ -84,8 +87,8 @@ def classify_threat(
         factors.append("LOW: Standard conversational dialogue without imminent risk")
 
     logger.info(
-        f"Threat classification: combined={combined:.3f}, level={level}, "
-        f"alert={alert_required}, verified_df={deepfake_verified}"
+        f"Threat classification: combined={combined:.3f}, scam={scam_score:.3f}, "
+        f"level={level}, alert={alert_required}, voice_status={voice_status}"
     )
 
     return {
@@ -93,4 +96,7 @@ def classify_threat(
         "threat_level": level,
         "alert_required": alert_required,
         "threat_factors": factors,
+        "scam_language_score": scam_score,
+        "voice_authenticity_score": voice_score,
+        "voice_authenticity_status": voice_status,
     }

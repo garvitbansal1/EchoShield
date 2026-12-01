@@ -1,7 +1,15 @@
 {
   "model_name": "HistGradientBoosting",
   "calibrated": true,
-  "calibration_method": "Platt Scaling (Sigmoid)",
+  "calibration_method": "Platt Scaling (Sigmoid, 5-fold CV on Train)",
+  "split_strategy": "speaker_and_corpus_disjoint",
+  "optimal_threshold": 0.4896,
+  "threshold_selection": {
+    "method": "Validation EER / F1 calibration",
+    "val_eer": 0.0185,
+    "val_eer_threshold": 0.4896,
+    "val_f1_optimal_threshold": 0.635
+  },
   "feature_count": 91,
   "feature_names": [
     "mfcc_0_mean",
@@ -102,87 +110,105 @@
     "NATURAL_HUMAN"
   ],
   "test_metrics": {
-    "accuracy": 0.9926,
-    "macro_precision": 0.9928,
-    "macro_recall": 0.9926,
-    "macro_f1": 0.9926,
-    "confusion_matrix": [
+    "accuracy_3class": 0.662,
+    "macro_precision_3class": 0.7467,
+    "macro_recall_3class": 0.7469,
+    "macro_f1_3class": 0.7437,
+    "confusion_matrix_3class": [
       [
-        44,
+        133,
         0,
-        1
+        65
       ],
       [
         0,
-        45,
+        60,
         0
       ],
       [
+        103,
         0,
-        0,
-        45
+        136
       ]
     ],
-    "per_class": {
-      "AI_GENERATED": {
-        "precision": 1.0,
-        "recall": 0.9778,
-        "f1_score": 0.9888,
-        "support": 45
-      },
-      "ROBOCALL_IVR": {
-        "precision": 1.0,
-        "recall": 1.0,
-        "f1_score": 1.0,
-        "support": 45
-      },
-      "NATURAL_HUMAN": {
-        "precision": 0.9783,
-        "recall": 1.0,
-        "f1_score": 0.989,
-        "support": 45
+    "binary_ai_detection": {
+      "threshold": 0.4896,
+      "accuracy": 0.6539,
+      "precision": 0.5542,
+      "recall": 0.6717,
+      "f1_score": 0.6073,
+      "roc_auc": 0.7243,
+      "eer": 0.3381,
+      "eer_threshold": 0.5018,
+      "fpr": 0.3579,
+      "fnr": 0.3283,
+      "confusion_matrix": {
+        "tn": 192,
+        "fp": 107,
+        "fn": 65,
+        "tp": 133
       }
-    },
-    "false_positives": {
-      "human_falsely_flagged_as_ai": 0,
-      "ivr_falsely_flagged_as_ai": 0,
-      "ai_falsely_passed_as_human": 1
-    },
-    "uncertain_cases_test": 0
+    }
   },
   "model_comparison": {
+    "LogisticRegression_L2": {
+      "train_group_cv_auc": 0.1582,
+      "val_accuracy": 0.9902,
+      "val_precision_macro": 0.9906,
+      "val_recall_macro": 0.9906,
+      "val_f1_macro": 0.9906,
+      "val_ai_roc_auc": 0.9958,
+      "selection_score": 0.577,
+      "train_time_sec": 0.088
+    },
     "HistGradientBoosting": {
-      "val_accuracy": 0.9926,
-      "val_precision_macro": 0.9928,
-      "val_recall_macro": 0.9926,
-      "val_f1_macro": 0.9926,
-      "train_time_sec": 5.59
+      "train_group_cv_auc": 0.2581,
+      "val_accuracy": 0.9608,
+      "val_precision_macro": 0.9618,
+      "val_recall_macro": 0.9646,
+      "val_f1_macro": 0.9627,
+      "val_ai_roc_auc": 0.997,
+      "selection_score": 0.6275,
+      "train_time_sec": 2.488
+    },
+    "ExtraTrees": {
+      "train_group_cv_auc": 0.1142,
+      "val_accuracy": 1.0,
+      "val_precision_macro": 1.0,
+      "val_recall_macro": 1.0,
+      "val_f1_macro": 1.0,
+      "val_ai_roc_auc": 1.0,
+      "selection_score": 0.5571,
+      "train_time_sec": 0.715
     },
     "RandomForest": {
-      "val_accuracy": 0.9778,
-      "val_precision_macro": 0.9779,
-      "val_recall_macro": 0.9778,
-      "val_f1_macro": 0.9778,
-      "train_time_sec": 1.048
+      "train_group_cv_auc": 0.1726,
+      "val_accuracy": 1.0,
+      "val_precision_macro": 1.0,
+      "val_recall_macro": 1.0,
+      "val_f1_macro": 1.0,
+      "val_ai_roc_auc": 1.0,
+      "selection_score": 0.5863,
+      "train_time_sec": 0.917
     },
     "MLP_NeuralNet": {
-      "val_accuracy": 0.9778,
-      "val_precision_macro": 0.9779,
-      "val_recall_macro": 0.9778,
-      "val_f1_macro": 0.9778,
-      "train_time_sec": 1.273
+      "train_group_cv_auc": 0.1018,
+      "val_accuracy": 0.9559,
+      "val_precision_macro": 0.9581,
+      "val_recall_macro": 0.951,
+      "val_f1_macro": 0.9534,
+      "val_ai_roc_auc": 0.9951,
+      "selection_score": 0.5485,
+      "train_time_sec": 0.974
     }
   },
   "dataset_summary": {
-    "total_samples": 900,
-    "train_samples": 630,
-    "val_samples": 135,
-    "test_samples": 135,
-    "class_distribution": {
-      "AI_GENERATED": 300,
-      "ROBOCALL_IVR": 300,
-      "NATURAL_HUMAN": 300
-    }
+    "train_files": 702,
+    "val_files": 204,
+    "test_files": 497,
+    "train_windows": 1274,
+    "val_windows": 343,
+    "test_windows": 852
   },
-  "training_timestamp": "2026-11-01T10:44:45Z"
+  "training_timestamp": "2026-12-01T15:05:56Z"
 }

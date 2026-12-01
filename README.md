@@ -393,33 +393,94 @@ Response:
 
 ---
 
-## 🧠 AI Architecture
+## 🧠 AI Architecture & Deepfake Evaluation
 
-### Threat Scoring Formula
+### Threat Classification Logic (`threat_classifier.py`)
+
+EchoShield keeps **scam-language detection** (`scam_language_score`), **voice authenticity** (`voice_authenticity_status`: `"verified"` or `"unverified"`), and **overall threat score** strictly separated:
+
+- **When deepfake detection is unverified** (`detector_status: "unverified"`): voice authenticity is isolated completely from the threat score so a missing/untrained checkpoint never inflates or dilutes `overall_threat_score`.
+- **When deepfake detection is verified** (`detector_status: "verified"`):
+  - Verified AI voice + scam tactics escalates to `CRITICAL` (`min(max(scam_score, 0.75) + 0.20, 1.0)`).
+  - Verified AI voice without scam tactics (e.g., benign IVR/assistant) is capped at `MEDIUM` (`<= 0.45`).
+  - Verified natural human voice preserves the full `scam_score` (human scammers are never downgraded).
 
 ```
-overall_score = (deepfake_confidence × 0.40) + (urgency_score × 0.60)
-if is_deepfake: overall_score += 0.20 (capped at 1.0)
-
 LOW      = score < 0.35
-MEDIUM   = 0.35 ≤ score < 0.60
-HIGH     = 0.60 ≤ score < 0.85
-CRITICAL = score ≥ 0.85
+MEDIUM   = 0.35 ≤ score < 0.55
+HIGH     = 0.55 ≤ score < 0.80
+CRITICAL = score ≥ 0.80
 ```
 
-### Deepfake Detection Pipeline
+### Deepfake / Voice Authenticity Detection Pipeline
 
-1. Load audio with `librosa` at 16kHz
-2. Extract 128-band Mel spectrogram
-3. Resize to 128×128 pixels
-4. Pass through `SpectrogramCNN` (Conv2D → MaxPool → FC → Sigmoid)
-5. Output confidence score 0.0–1.0
+1. **Unified Preprocessing (`backend/app/ml/preprocessing.py`)** — Shared identically across training, evaluation, and inference:
+   - Multi-format decoding for **WAV, MP3, M4A, OGG, WebM, FLAC, AAC** (via PyAV, `soundfile`, strict `wave`, and `librosa`), rejecting corrupted/truncated streams instead of misinterpreting them as raw PCM.
+   - Automatic mono downmixing, resampling to **16,000 Hz**, DC-offset removal, silence checks (`peak >= 0.005`, `rms >= 0.001`), and deterministic peak normalization (`0.95`).
+   - Overlapping windowing for recordings longer than 3.0s (**3.0s windows, 1.5s hop**, 50% overlap), returning per-window scores, window count, and timestamps of suspicious windows, aggregated via speech-energy-weighted probability averaging.
+   - Consistent padding/trimming (`48,000` samples) and 128-band log Mel-spectrogram generation (`128 × 128`) for neural models.
+2. **Active Model Backends (`backend/app/services/deepfake_detector.py`)**:
+   - **Default Production Model (`.pkl`)**: 5-fold Platt-calibrated `HistGradientBoostingClassifier` over 91 acoustic features (`RobustScaler` fit strictly on training windows), loaded from `backend/app/ml/voice_classifier.pkl`.
+   - **Optional PyTorch / HuggingFace Models**: Supports trained `.pt`/`.pth` checkpoints for `SpectrogramCNN` and `RawNet2Light` (when `torch` is installed), or an explicit HuggingFace `audio-classification` model via `DEEPFAKE_HF_MODEL`.
+   - **Explicit Unverified Behavior**: No pre-trained PyTorch weights are bundled for `SpectrogramCNN` or `RawNet2Light`. If `DEEPFAKE_MODEL_PATH` is unset, missing, or invalid, the detector does **not** run random weights and explicitly returns `detector_status: "unverified"`, `is_deepfake: false`, and `deepfake_confidence: 0.0`.
 
-> 🔬 **Production**: Replace `SpectrogramCNN` with a trained model such as **RawNet2** or **AASIST** for real deepfake detection. Set `DEEPFAKE_MODEL_PATH` in `.env` to load pre-trained weights.
+### Dataset & Leakage-Free Splits (`backend/ml_training/dataset_splits.py`)
+
+Audio samples across 3 categories (`AI_GENERATED`: 472, `ROBOCALL_IVR`: 300, `NATURAL_HUMAN`: 631) are partitioned with **strict speaker and corpus separation** (zero file or speaker overlap across splits):
+
+| Split | Human Speakers / Bonafide Sources | AI / Spoof Sources | IVR / Robocall | Total Files (3s Windows) |
+|---|---|---|---|---|
+| **Train** | `cmu_bdl`, `cmu_jmk`, `cmu_clb`, `asv15_auth` (312) | `asv15_spoof` (140), `gtts_neural` 0–69 (70) | FreeSWITCH Callie 0–179 (180) | 702 (1,274 windows) |
+| **Val (Dev)** | `cmu_rms` (80, unseen speaker) | `asv15_spoof` (49), `gtts_neural` 70–84 (15) | FreeSWITCH Callie 180–239 (60) | 204 (343 windows) |
+| **Test (Held-Out)** | `cmu_slt`, `cmu_awb`, `asv17_auth` (239, unseen speakers) | `asv17_spoof` (183, unseen corpus), `gtts_neural` 85–99 (15) | FreeSWITCH Callie 240–299 (60) | 497 (852 windows) |
+
+### Threshold Selection
+
+Instead of assuming an arbitrary `0.60` cutoff, `train_voice_classifier.py` calibrates probabilities on Training data (5-fold CV) and selects the decision threshold by minimizing **Equal Error Rate (EER)** on the unseen Validation split:
+- Validation EER: **1.85%** at threshold **`0.4896`** (saved as `optimal_threshold` in `backend/app/ml/voice_model_metadata.json`).
+- Overridable at runtime via `DEEPFAKE_THRESHOLD`.
+
+### Evaluation Methodology & Actual Measured Metrics (`backend/evaluate_deepfake.py`)
+
+Run reproducible evaluation on the held-out Test split via:
+
+```bash
+python backend/evaluate_deepfake.py --split test --output backend/evaluation_results.json
+```
+
+Measured results on the **strict speaker- and corpus-disjoint Held-Out Test split** (`backend/evaluation_results.json`, Bonafide Human vs. AI/Spoof, **437 files**: 198 spoof / 239 bonafide, threshold `0.4896`):
+
+| Metric | Measured Value |
+|---|---|
+| **Accuracy** | **60.64%** |
+| **Precision** | **55.42%** |
+| **Recall** | **67.17%** |
+| **F1-Score** | **60.73%** |
+| **ROC-AUC** | **0.6574** |
+| **Equal Error Rate (EER)** | **37.77%** (at threshold `0.5244`) |
+| **False Positive Rate (FPR)** | **44.77%** |
+| **False Negative Rate (FNR)** | **32.83%** |
+| **Confusion Matrix** | `TN=132, FP=107, FN=65, TP=133` |
+
+When automated IVR (`freeswitch_ivr`, 60 files) is included as non-AI negative (`--include-ivr`, 497 test files, recorded in `voice_model_metadata.json`), binary AI detection measures **65.39% accuracy**, **0.7243 ROC-AUC**, **33.81% EER**, and **100.0%** accuracy on `freeswitch_ivr` and `gtts_test`.
+
+**Per-Source / Per-Speaker Test Breakdown:**
+- `gtts_test` (unseen neural TTS scripts, n=15): **100.0%** accuracy (mean score `0.9734`)
+- `freeswitch_ivr` (automated telephony IVR, n=60): **100.0%** accuracy (mean score `0.0092`)
+- `cmu_slt` (unseen US female speaker, n=142): **77.5%** accuracy (mean score `0.3153`)
+- `asv17_spoof` (unseen ASVspoof 2017 corpus, n=183): **64.5%** accuracy (mean score `0.5438`)
+- `asv17_auth` (unseen ASVspoof 2017 bonafide, n=17): **58.8%** accuracy (mean score `0.4089`)
+- `cmu_awb` (unseen Scottish male speaker, n=80): **15.0%** accuracy (mean score `0.6428`)
+
+### Limitations
+
+1. **Accent & Channel Sensitivity**: Under strict speaker-disjoint evaluation, unseen accents not represented in training human speech (e.g., Scottish speaker `cmu_awb`, 15.0% accuracy) trigger elevated false positives because acoustic MFCC statistics correlate with speaker/accent shifts.
+2. **Cross-Task Generalization (TTS vs. Replay)**: Training spoofs consist of synthetic TTS/VC (`ASVspoof 2015` + `gTTS`), whereas the `ASVspoof 2017` test partition consists of physical-access replay attacks (64.5% accuracy).
+3. **PyTorch Neural Weights**: `SpectrogramCNN` and `RawNet2Light` architectures are implemented in `deepfake_detector.py`, but no pre-trained `.pt`/`.pth` weights are bundled in the repository; unless a verified checkpoint is supplied via `DEEPFAKE_MODEL_PATH` or `DEEPFAKE_HF_MODEL`, PyTorch-only mode reports `detector_status: "unverified"`.
 
 ### Scam Detection Patterns
 
-25+ weighted regex patterns covering:
+25+ weighted regex patterns + TF-IDF ML classifier (`scam_detector.py`) covering:
 - Urgency demands: "send money immediately", "transfer funds now"
 - Account threats: "account will be blocked/suspended"
 - Fear tactics: "you will be arrested", "warrant issued"
@@ -437,8 +498,9 @@ CRITICAL = score ≥ 0.85
 | `JWT_SECRET_KEY` | (required) | JWT signing secret — change in production! |
 | `JWT_EXPIRE_MINUTES` | `1440` | Token expiry (24 hours) |
 | `WHISPER_MODEL` | `base` | Whisper model: tiny/base/small/medium/large |
-| `DEEPFAKE_MODEL_PATH` | `` | Path to trained deepfake model weights |
-| `DEEPFAKE_THRESHOLD` | `0.6` | Score above which call is flagged as deepfake |
+| `DEEPFAKE_MODEL_PATH` | `` | Path to trained deepfake checkpoint (`.pkl`, `.pt`, `.pth`) |
+| `DEEPFAKE_HF_MODEL` | `` | Optional HuggingFace audio-classification model ID |
+| `DEEPFAKE_THRESHOLD` | `0.4896` | Optional override for model's calibrated EER threshold |
 | `ANTHROPIC_API_KEY` | `` | For dynamic AI negotiator strategies |
 | `TELEGRAM_BOT_TOKEN` | `` | Optional Telegram alert bot |
 | `TELEGRAM_CHAT_ID` | `` | Optional Telegram alert recipient |

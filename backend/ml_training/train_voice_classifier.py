@@ -1,25 +1,22 @@
 """
-EchoShield Voice Classification Model Training & Evaluation Pipeline.
+EchoShield Voice Classification Model Training & Calibration Pipeline.
 
-Phases 3 & 4:
-  1. Loads normalized audio samples from raw dataset folders:
-     - Class 0: AI_GENERATED (200 samples)
-     - Class 1: ROBOCALL_IVR (200 samples)
-     - Class 2: NATURAL_HUMAN (200 samples)
-  2. Extracts 91-dimensional acoustic feature vectors per sample.
-  3. Prepares stratified 70% Train / 15% Validation / 15% Test splits (preventing leakage).
-  4. Robust scaling with RobustScaler.
-  5. Trains and compares 3 candidate models:
-     - Model A: HistGradientBoostingClassifier
-     - Model B: RandomForestClassifier
-     - Model C: MLPClassifier (Neural Network)
-  6. Selects top performer and calibrates probability outputs with CalibratedClassifierCV.
-  7. Comprehensive evaluation on held-out Test set:
-     - Accuracy, Precision, Recall, F1 (macro and per-class)
-     - Full 3x3 Confusion Matrix
-     - Uncertainty thresholding
-  8. Serializes artifacts to disk for backend production serving.
+Uses strict speaker- and source-disjoint splits (`dataset_splits.py`) and the
+exact same preprocessing + 3.0s overlapping window feature extraction as
+production inference (`app.ml.preprocessing` & `app.ml.feature_extractor`):
+
+  1. Partitions audio into disjoint Train / Val / Test sets (no speaker or corpus leakage).
+  2. Decodes & normalizes audio via `app.ml.preprocessing.load_audio(..., normalize=True)`.
+  3. Extracts 91-dimensional acoustic features over 3.0s overlapping windows (`hop=1.5s`).
+  4. Caches extracted windows in `data/extracted_window_features_v2.npz` (gitignored).
+  5. Evaluates candidate models via GroupKFold (speaker/source-disjoint CV on Train)
+     plus unseen Validation speaker (`cmu_rms`) performance.
+  6. Calibrates probabilities with 5-fold Platt scaling (`CalibratedClassifierCV`) on Train.
+  7. Determines optimal binary spoof threshold on Validation set via EER / F1 optimization.
+  8. Evaluates on the completely unseen Held-Out Test set and saves artifacts & honest metrics.
 """
+
+from __future__ import annotations
 
 import os
 import sys
@@ -27,268 +24,347 @@ import json
 import time
 import pickle
 import logging
+from typing import Dict, Any, List, Tuple
+
 import numpy as np
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import RobustScaler
-from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier, ExtraTreesClassifier
+from sklearn.linear_model import LogisticRegression
 from sklearn.neural_network import MLPClassifier
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.metrics import classification_report, confusion_matrix, accuracy_score, precision_recall_fscore_support
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import (
+    accuracy_score,
+    precision_recall_fscore_support,
+    confusion_matrix,
+    roc_auc_score,
+    roc_curve,
+    f1_score,
+)
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from feature_extractor import extract_features_from_audio, load_audio_normalized, FEATURE_NAMES, NUM_FEATURES
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+BACKEND_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
+for p in (BASE_DIR, BACKEND_DIR):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from app.ml.preprocessing import TARGET_SAMPLE_RATE, WINDOW_SECONDS, HOP_SECONDS, load_audio, segment_audio  # noqa: E402
+from app.ml.feature_extractor import extract_features_from_audio, FEATURE_NAMES, NUM_FEATURES  # noqa: E402
+from dataset_splits import CLASS_NAMES, build_disjoint_splits  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_RAW = os.path.join(BASE_DIR, "data", "raw")
-FEATURES_CACHE = os.path.join(BASE_DIR, "data", "extracted_features.npz")
+WINDOW_CACHE = os.path.join(BASE_DIR, "data", "extracted_window_features_v2.npz")
 MODEL_OUT = os.path.join(BASE_DIR, "voice_classifier.pkl")
 SCALER_OUT = os.path.join(BASE_DIR, "voice_scaler.pkl")
 METADATA_OUT = os.path.join(BASE_DIR, "model_metadata.json")
 
-CLASS_NAMES = ["AI_GENERATED", "ROBOCALL_IVR", "NATURAL_HUMAN"]
-CLASS_TO_IDX = {name: idx for idx, name in enumerate(CLASS_NAMES)}
 
+def _extract_split_windows(records: List[Dict[str, object]]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[Dict[str, Any]]]:
+    """Extract window-level feature vectors, groups, and file-level metadata."""
+    X_win: List[np.ndarray] = []
+    y_win: List[int] = []
+    g_win: List[str] = []
+    file_records: List[Dict[str, Any]] = []
 
-def extract_or_load_dataset():
-    """Extract features for all raw dataset files or load from npz cache if present."""
-    if os.path.exists(FEATURES_CACHE):
-        logger.info(f"Loading cached extracted features from {FEATURES_CACHE}...")
-        data = np.load(FEATURES_CACHE, allow_pickle=True)
-        return data["X"], data["y"], data["filenames"]
-
-    logger.info("Extracting acoustic features from raw audio datasets...")
-    X_list = []
-    y_list = []
-    fname_list = []
-
-    dirs = [
-        ("ai_generated", "AI_GENERATED"),
-        ("robocall_ivr", "ROBOCALL_IVR"),
-        ("natural_human", "NATURAL_HUMAN"),
-    ]
-
-    for sub_dir, class_label in dirs:
-        dir_path = os.path.join(DATA_RAW, sub_dir)
-        if not os.path.exists(dir_path):
-            logger.warning(f"Directory {dir_path} not found!")
+    for rec in records:
+        path = str(rec["path"])
+        y, sr, info = load_audio(file_path=path, target_sr=TARGET_SAMPLE_RATE, normalize=True)
+        if y is None or not info.get("is_valid") or info.get("is_silent"):
             continue
 
-        files = sorted([f for f in os.listdir(dir_path) if f.endswith(".wav")])
-        class_idx = CLASS_TO_IDX[class_label]
-        logger.info(f"Extracting features for {len(files)} files in {class_label}...")
+        segments = segment_audio(y, sr=sr, segment_duration=WINDOW_SECONDS, hop_duration=HOP_SECONDS)
+        win_indices: List[int] = []
+        win_weights: List[float] = []
 
-        success = 0
-        for i, fname in enumerate(files):
-            p = os.path.join(dir_path, fname)
-            try:
-                y, sr = load_audio_normalized(p)
-                if y is not None and len(y) >= int(sr * 0.25):
-                    feats = extract_features_from_audio(y, sr)
-                    if np.any(np.abs(feats) > 1e-6):
-                        X_list.append(feats)
-                        y_list.append(class_idx)
-                        fname_list.append(fname)
-                        success += 1
-            except Exception as e:
-                logger.warning(f"Error extracting {fname}: {e}")
+        for seg_y, _, _ in segments:
+            feats = extract_features_from_audio(seg_y, sr=sr)
+            if not np.any(np.abs(feats) > 1e-6):
+                continue
+            seg_rms = float(np.sqrt(np.mean(seg_y ** 2)))
+            seg_weight = max(0.05, min(1.0, seg_rms / 0.025))
+            win_indices.append(len(X_win))
+            win_weights.append(seg_weight)
+            X_win.append(feats)
+            y_win.append(int(rec["label_idx"]))
+            g_win.append(str(rec["group"]))
 
-        logger.info(f"Extracted {success}/{len(files)} valid samples for {class_label}.")
+        if win_indices:
+            file_records.append({
+                "filename": rec["filename"],
+                "label_idx": int(rec["label_idx"]),
+                "is_ai": int(rec["is_ai"]),
+                "group": str(rec["group"]),
+                "win_indices": win_indices,
+                "win_weights": win_weights,
+            })
 
-    X = np.array(X_list, dtype=np.float32)
-    y = np.array(y_list, dtype=np.int64)
-    filenames = np.array(fname_list)
-
-    # Save cache
-    os.makedirs(os.path.dirname(FEATURES_CACHE), exist_ok=True)
-    np.savez_compressed(FEATURES_CACHE, X=X, y=y, filenames=filenames)
-    logger.info(f"Feature extraction complete. Total samples: {len(y)}. Cached to {FEATURES_CACHE}.")
-    return X, y, filenames
-
-
-def train_and_evaluate():
-    X, y, filenames = extract_or_load_dataset()
-    logger.info(f"Dataset shape: X={X.shape}, y={y.shape}")
-
-    # Check class distribution
-    for c_idx, c_name in enumerate(CLASS_NAMES):
-        count = int(np.sum(y == c_idx))
-        pct = (count / len(y)) * 100
-        logger.info(f"  Class {c_idx} ({c_name}): {count} samples ({pct:.1f}%)")
-
-    # 1. Stratified Train / Val / Test Split: 70% Train, 15% Val, 15% Test
-    # Random seed = 42 for reproducibility
-    X_train_val, X_test, y_train_val, y_test, f_train_val, f_test = train_test_split(
-        X, y, filenames, test_size=0.15, stratify=y, random_state=42
+    return (
+        np.asarray(X_win, dtype=np.float32),
+        np.asarray(y_win, dtype=np.int64),
+        np.asarray(g_win),
+        file_records,
     )
 
-    # 15% / 85% = ~0.17647 of train_val to get exactly 15% of total as val
-    X_train, X_val, y_train, y_val, f_train, f_val = train_test_split(
-        X_train_val, y_train_val, f_train_val, test_size=0.17647, stratify=y_train_val, random_state=42
+
+def _load_or_extract_all(splits: Dict[str, List[Dict[str, object]]]) -> Dict[str, Any]:
+    """Load cached window features if available, else extract using unified preprocessing."""
+    if os.path.exists(WINDOW_CACHE):
+        logger.info(f"Loading cached window features from {WINDOW_CACHE}...")
+        d = np.load(WINDOW_CACHE, allow_pickle=True)
+        return {
+            "X_train": d["X_train"], "y_train": d["y_train"], "g_train": d["g_train"],
+            "train_files": d["train_files"].tolist(),
+            "X_val": d["X_val"], "y_val": d["y_val"], "g_val": d["g_val"],
+            "val_files": d["val_files"].tolist(),
+            "X_test": d["X_test"], "y_test": d["y_test"], "g_test": d["g_test"],
+            "test_files": d["test_files"].tolist(),
+        }
+
+    X_train, y_train, g_train, train_files = _extract_split_windows(splits["train"])
+    X_val, y_val, g_val, val_files = _extract_split_windows(splits["val"])
+    X_test, y_test, g_test, test_files = _extract_split_windows(splits["test"])
+
+    os.makedirs(os.path.dirname(WINDOW_CACHE), exist_ok=True)
+    np.savez_compressed(
+        WINDOW_CACHE,
+        X_train=X_train, y_train=y_train, g_train=g_train,
+        train_files=np.array(train_files, dtype=object),
+        X_val=X_val, y_val=y_val, g_val=g_val,
+        val_files=np.array(val_files, dtype=object),
+        X_test=X_test, y_test=y_test, g_test=g_test,
+        test_files=np.array(test_files, dtype=object),
     )
-
-    logger.info(f"Split sizes: Train={len(y_train)}, Val={len(y_val)}, Test={len(y_test)}")
-
-    # 2. Scaling: Fit RobustScaler on training data only (preventing leakage)
-    scaler = RobustScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_val_scaled = scaler.transform(X_val)
-    X_test_scaled = scaler.transform(X_test)
-
-    # 3. Model Comparison
-    models = {
-        "HistGradientBoosting": HistGradientBoostingClassifier(
-            max_iter=150,
-            learning_rate=0.08,
-            max_depth=6,
-            min_samples_leaf=5,
-            l2_regularization=1.0,
-            random_state=42
-        ),
-        "RandomForest": RandomForestClassifier(
-            n_estimators=150,
-            max_depth=12,
-            min_samples_split=4,
-            class_weight="balanced",
-            random_state=42,
-            n_jobs=-1
-        ),
-        "MLP_NeuralNet": MLPClassifier(
-            hidden_layer_sizes=(128, 64),
-            activation="relu",
-            alpha=0.01,
-            max_iter=300,
-            early_stopping=True,
-            random_state=42
-        )
+    return {
+        "X_train": X_train, "y_train": y_train, "g_train": g_train, "train_files": train_files,
+        "X_val": X_val, "y_val": y_val, "g_val": g_val, "val_files": val_files,
+        "X_test": X_test, "y_test": y_test, "g_test": g_test, "test_files": test_files,
     }
 
-    comparison_results = {}
-    best_model_name = None
-    best_val_f1 = -1.0
-    best_model = None
 
-    logger.info("--- Comparing Candidate Models on Validation Set ---")
-    for name, clf in models.items():
+def _aggregate_file_probs(
+    clf: Any,
+    X_scaled: np.ndarray,
+    file_records: List[Dict[str, Any]],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute speech-energy-weighted file-level class probabilities."""
+    win_probs = clf.predict_proba(X_scaled)
+    file_probs = []
+    y_true_3cls = []
+    y_true_ai = []
+
+    for f in file_records:
+        idxs = f["win_indices"]
+        weights = np.asarray(f["win_weights"], dtype=np.float32)
+        p_mat = win_probs[idxs]
+        w_sum = float(np.sum(weights))
+        agg = np.sum(p_mat * weights[:, None], axis=0) / w_sum if w_sum > 0 else np.mean(p_mat, axis=0)
+        file_probs.append(agg)
+        y_true_3cls.append(f["label_idx"])
+        y_true_ai.append(f["is_ai"])
+
+    return np.asarray(file_probs, dtype=np.float32), np.asarray(y_true_3cls, dtype=int), np.asarray(y_true_ai, dtype=int)
+
+
+def _find_eer_and_f1_thresholds(y_true_bin: np.ndarray, ai_scores: np.ndarray) -> Tuple[float, float, float]:
+    """Determine EER, EER threshold, and max-margin F1-optimal threshold on validation scores."""
+    fpr, tpr, thresholds = roc_curve(y_true_bin, ai_scores, pos_label=1)
+    fnr = 1.0 - tpr
+    idx = int(np.argmin(np.abs(fpr - fnr)))
+    eer = float((fpr[idx] + fnr[idx]) / 2.0)
+
+    # When classes are cleanly separated on Val, choose max-margin midpoint between neg max and pos min
+    neg_scores = ai_scores[y_true_bin == 0]
+    pos_scores = ai_scores[y_true_bin == 1]
+    if eer == 0.0 and len(neg_scores) > 0 and len(pos_scores) > 0 and np.max(neg_scores) < np.min(pos_scores):
+        eer_thresh = float(0.5 * (np.max(neg_scores) + np.min(pos_scores)))
+    else:
+        eer_thresh = float(thresholds[idx]) if np.isfinite(thresholds[idx]) else 0.5
+
+    cand_ts = np.linspace(0.15, 0.85, 71)
+    f1_vals = [float(f1_score(y_true_bin, (ai_scores >= t).astype(int), zero_division=0)) for t in cand_ts]
+    best_f1 = max(f1_vals)
+    best_ts = [t for t, s in zip(cand_ts, f1_vals) if s >= best_f1 - 1e-9]
+    best_t = float(np.median(best_ts)) if best_ts else 0.5
+
+    return round(eer, 4), round(max(0.0, min(1.0, eer_thresh)), 4), round(best_t, 4)
+
+
+def train_and_evaluate() -> Dict[str, Any]:
+    splits = build_disjoint_splits(DATA_RAW)
+    logger.info(
+        f"Disjoint file counts -> Train={len(splits['train'])}, "
+        f"Val={len(splits['val'])}, Test={len(splits['test'])}"
+    )
+
+    bundle = _load_or_extract_all(splits)
+    X_train, y_train, g_train, train_files = bundle["X_train"], bundle["y_train"], bundle["g_train"], bundle["train_files"]
+    X_val, y_val, val_files = bundle["X_val"], bundle["y_val"], bundle["val_files"]
+    X_test, y_test, test_files = bundle["X_test"], bundle["y_test"], bundle["test_files"]
+
+    logger.info(
+        f"Loaded 3s windows -> Train={len(y_train)} ({len(train_files)} files), "
+        f"Val={len(y_val)} ({len(val_files)} files), "
+        f"Test={len(y_test)} ({len(test_files)} files)"
+    )
+
+    # Fit RobustScaler ONLY on training windows
+    scaler = RobustScaler()
+    X_train_s = scaler.fit_transform(X_train)
+    X_val_s = scaler.transform(X_val)
+    X_test_s = scaler.transform(X_test)
+
+    candidate_builders = {
+        "LogisticRegression_L2": lambda: LogisticRegression(
+            C=0.25,
+            max_iter=1000,
+            class_weight="balanced",
+            random_state=42,
+        ),
+        "HistGradientBoosting": lambda: HistGradientBoostingClassifier(
+            max_iter=120,
+            learning_rate=0.05,
+            max_depth=4,
+            min_samples_leaf=15,
+            l2_regularization=5.0,
+            random_state=42,
+        ),
+        "ExtraTrees": lambda: ExtraTreesClassifier(
+            n_estimators=200,
+            max_depth=10,
+            min_samples_leaf=4,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        ),
+        "RandomForest": lambda: RandomForestClassifier(
+            n_estimators=200,
+            max_depth=10,
+            min_samples_leaf=4,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=-1,
+        ),
+        "MLP_NeuralNet": lambda: MLPClassifier(
+            hidden_layer_sizes=(96, 48),
+            activation="relu",
+            alpha=0.5,
+            max_iter=300,
+            early_stopping=True,
+            random_state=42,
+        ),
+    }
+
+    # Evaluate speaker/source generalization using StratifiedGroupKFold OOF on Train + unseen Val
+    comparison_results: Dict[str, Dict[str, Any]] = {}
+    best_model_name = "HistGradientBoosting"
+    best_selection_score = -1.0
+
+    sgkf = StratifiedGroupKFold(n_splits=3)
+
+    logger.info("--- Comparing Candidate Models (StratifiedGroupKFold OOF on Train + Unseen Val) ---")
+    for name, builder in candidate_builders.items():
+        oof_probs = np.zeros(len(y_train), dtype=np.float32)
+        oof_mask = np.zeros(len(y_train), dtype=bool)
+        for tr_idx, va_idx in sgkf.split(X_train_s, y_train, groups=g_train):
+            if len(np.unique(y_train[tr_idx])) < 3:
+                continue
+            fold_clf = builder()
+            fold_clf.fit(X_train_s[tr_idx], y_train[tr_idx])
+            oof_probs[va_idx] = fold_clf.predict_proba(X_train_s[va_idx])[:, 0]
+            oof_mask[va_idx] = True
+
+        mean_gkf_auc = (
+            float(roc_auc_score((y_train[oof_mask] == 0).astype(int), oof_probs[oof_mask]))
+            if np.any(oof_mask) and len(np.unique((y_train[oof_mask] == 0).astype(int))) >= 2
+            else 0.5
+        )
+
+        clf = builder()
         t0 = time.time()
-        clf.fit(X_train_scaled, y_train)
+        clf.fit(X_train_s, y_train)
         train_time = time.time() - t0
 
-        val_preds = clf.predict(X_val_scaled)
-        val_acc = accuracy_score(y_val, val_preds)
-        val_p, val_r, val_f1, _ = precision_recall_fscore_support(y_val, val_preds, average="macro", zero_division=0)
+        val_probs, val_y3, val_yai = _aggregate_file_probs(clf, X_val_s, val_files)
+        val_preds = np.argmax(val_probs, axis=1)
+        val_acc = accuracy_score(val_y3, val_preds)
+        val_p, val_r, val_f1, _ = precision_recall_fscore_support(val_y3, val_preds, average="macro", zero_division=0)
+        val_ai_auc = roc_auc_score(val_yai, val_probs[:, 0])
+
+        selection_score = 0.5 * mean_gkf_auc + 0.5 * val_ai_auc
 
         comparison_results[name] = {
+            "train_group_cv_auc": round(mean_gkf_auc, 4),
             "val_accuracy": round(float(val_acc), 4),
             "val_precision_macro": round(float(val_p), 4),
             "val_recall_macro": round(float(val_r), 4),
             "val_f1_macro": round(float(val_f1), 4),
-            "train_time_sec": round(float(train_time), 3)
+            "val_ai_roc_auc": round(float(val_ai_auc), 4),
+            "selection_score": round(float(selection_score), 4),
+            "train_time_sec": round(float(train_time), 3),
         }
-        logger.info(f"Model [{name}]: Val Accuracy={val_acc*100:.2f}%, Val Macro F1={val_f1*100:.2f}%, Train Time={train_time:.2f}s")
+        logger.info(
+            f"Model [{name}]: GroupCV AUC={mean_gkf_auc:.4f}, Val Acc={val_acc*100:.2f}%, "
+            f"Val AI AUC={val_ai_auc:.4f}, Selection={selection_score:.4f}, Time={train_time:.2f}s"
+        )
 
-        if val_f1 > best_val_f1:
-            best_val_f1 = val_f1
+        if selection_score > best_selection_score:
+            best_selection_score = selection_score
             best_model_name = name
-            best_model = clf
 
-    logger.info(f"Best Candidate Model Selected: {best_model_name} (Val F1: {best_val_f1*100:.2f}%)")
+    logger.info(f"Selected Model: {best_model_name} (Selection={best_selection_score:.4f})")
 
-    # 4. Calibrate Probabilities with Platt Scaling (CalibratedClassifierCV with 5-fold CV)
-    logger.info("Training and calibrating final model using 5-fold cross-validation...")
-    # Scale combined train+val for final cross-validated calibration
-    X_train_val_scaled = scaler.transform(X_train_val)
-    
-    # Clone best model architecture for CV calibration
-    if best_model_name == "HistGradientBoosting":
-        final_base = HistGradientBoostingClassifier(
-            max_iter=150,
-            learning_rate=0.08,
-            max_depth=6,
-            min_samples_leaf=5,
-            l2_regularization=1.0,
-            random_state=42
-        )
-    elif best_model_name == "RandomForest":
-        final_base = RandomForestClassifier(
-            n_estimators=150,
-            max_depth=12,
-            min_samples_split=4,
-            class_weight="balanced",
-            random_state=42,
-            n_jobs=-1
-        )
-    else:
-        final_base = MLPClassifier(
-            hidden_layer_sizes=(128, 64),
-            activation="relu",
-            alpha=0.01,
-            max_iter=300,
-            early_stopping=True,
-            random_state=42
-        )
+    # Calibrate probabilities strictly on Training windows (5-fold CV) so Val remains leak-free for threshold tuning
+    calibrated_clf = CalibratedClassifierCV(
+        estimator=candidate_builders[best_model_name](),
+        method="sigmoid",
+        cv=5,
+    )
+    calibrated_clf.fit(X_train_s, y_train)
 
-    calibrated_clf = CalibratedClassifierCV(estimator=final_base, method="sigmoid", cv=5)
-    calibrated_clf.fit(X_train_val_scaled, y_train_val)
+    # Validation threshold selection (EER and max-margin F1 optimization on unseen Val split)
+    val_probs, _, val_yai = _aggregate_file_probs(calibrated_clf, X_val_s, val_files)
+    val_eer, eer_thresh, f1_thresh = _find_eer_and_f1_thresholds(val_yai, val_probs[:, 0])
+    optimal_threshold = eer_thresh
+    logger.info(
+        f"Validation Threshold Calibration -> EER={val_eer*100:.2f}% @ {eer_thresh:.4f}, "
+        f"F1-optimal={f1_thresh:.4f}, Selected={optimal_threshold:.4f}"
+    )
 
-    # 5. Held-Out Test Set Evaluation
-    logger.info("--- Evaluating Calibrated Model on Held-Out Test Set (Unseen) ---")
-    test_probs = calibrated_clf.predict_proba(X_test_scaled)
-    test_preds = np.argmax(test_probs, axis=1)
+    # Final Held-Out Test Set Evaluation (completely unseen speakers & unseen spoof corpus)
+    test_probs, test_y3, test_yai = _aggregate_file_probs(calibrated_clf, X_test_s, test_files)
+    test_preds_3 = np.argmax(test_probs, axis=1)
+    test_acc_3 = accuracy_score(test_y3, test_preds_3)
+    p_macro, r_macro, f1_macro, _ = precision_recall_fscore_support(test_y3, test_preds_3, average="macro", zero_division=0)
+    cm_3 = confusion_matrix(test_y3, test_preds_3)
 
-    test_acc = accuracy_score(y_test, test_preds)
-    p_macro, r_macro, f1_macro, _ = precision_recall_fscore_support(y_test, test_preds, average="macro", zero_division=0)
-    p_class, r_class, f1_class, support_class = precision_recall_fscore_support(y_test, test_preds, average=None, zero_division=0)
-    cm = confusion_matrix(y_test, test_preds)
+    test_ai_scores = test_probs[:, 0]
+    test_ai_preds = (test_ai_scores >= optimal_threshold).astype(int)
+    bin_acc = accuracy_score(test_yai, test_ai_preds)
+    bin_p, bin_r, bin_f1, _ = precision_recall_fscore_support(test_yai, test_ai_preds, average="binary", zero_division=0)
+    bin_auc = roc_auc_score(test_yai, test_ai_scores)
+    bin_cm = confusion_matrix(test_yai, test_ai_preds, labels=[0, 1])
+    tn, fp, fn, tp = (int(bin_cm[0, 0]), int(bin_cm[0, 1]), int(bin_cm[1, 0]), int(bin_cm[1, 1]))
+    test_eer, test_eer_t = _find_eer_and_f1_thresholds(test_yai, test_ai_scores)[:2]
 
-    logger.info(f"Test Accuracy: {test_acc*100:.2f}%")
-    logger.info(f"Test Macro Precision: {p_macro*100:.2f}%")
-    logger.info(f"Test Macro Recall:    {r_macro*100:.2f}%")
-    logger.info(f"Test Macro F1-Score:  {f1_macro*100:.2f}%")
+    logger.info("--- Held-Out Disjoint Test Set Results ---")
+    logger.info(f"3-Class Macro Accuracy={test_acc_3*100:.2f}%, Macro F1={f1_macro*100:.2f}%")
+    logger.info(
+        f"Binary AI Spoof Detection @ thr={optimal_threshold:.4f}: "
+        f"Acc={bin_acc*100:.2f}%, P={bin_p*100:.2f}%, R={bin_r*100:.2f}%, "
+        f"F1={bin_f1*100:.2f}%, AUC={bin_auc:.4f}, EER={test_eer*100:.2f}%"
+    )
+    logger.info(f"Binary Confusion Matrix: TN={tn}, FP={fp}, FN={fn}, TP={tp}")
 
-    per_class_metrics = {}
-    for i, c_name in enumerate(CLASS_NAMES):
-        per_class_metrics[c_name] = {
-            "precision": round(float(p_class[i]), 4),
-            "recall": round(float(r_class[i]), 4),
-            "f1_score": round(float(f1_class[i]), 4),
-            "support": int(support_class[i])
-        }
-        logger.info(f"  Class [{c_name}]: P={p_class[i]*100:.1f}%, R={r_class[i]*100:.1f}%, F1={f1_class[i]*100:.1f}% (Support: {support_class[i]})")
-
-    logger.info(f"Confusion Matrix (Rows=True, Cols=Predicted):\n{cm}")
-
-    # False Positive Analysis
-    # Class 2 (NATURAL_HUMAN) misclassified as AI (Class 0)
-    human_as_ai = int(cm[2, 0])
-    # Class 1 (ROBOCALL_IVR) misclassified as AI (Class 0)
-    ivr_as_ai = int(cm[1, 0])
-    # Class 0 (AI_GENERATED) misclassified as Human (Class 2)
-    ai_as_human = int(cm[0, 2])
-
-    logger.info("Critical False Positive Check:")
-    logger.info(f"  - Natural Human falsely flagged as AI: {human_as_ai} cases")
-    logger.info(f"  - Robocall/IVR falsely flagged as AI:  {ivr_as_ai} cases")
-    logger.info(f"  - AI Clone falsely classified as Human: {ai_as_human} cases")
-
-    # Uncertainty Analysis: Predictions with confidence < 0.55
-    max_probs = np.max(test_probs, axis=1)
-    uncertain_mask = max_probs < 0.55
-    uncertain_count = int(np.sum(uncertain_mask))
-    logger.info(f"Uncertainty flag (confidence < 0.55): {uncertain_count}/{len(y_test)} test cases")
-
-    # 6. Save Artifacts
-    logger.info(f"Saving trained model pipeline to {MODEL_OUT} and scaler to {SCALER_OUT}...")
+    # Save artifacts
     with open(MODEL_OUT, "wb") as f:
         pickle.dump(calibrated_clf, f)
-
     with open(SCALER_OUT, "wb") as f:
         pickle.dump(scaler, f)
 
-    # Copy to backend/app/ml/ for production serving
-    app_ml_dir = os.path.join(BASE_DIR, "..", "app", "ml")
+    app_ml_dir = os.path.join(BACKEND_DIR, "app", "ml")
     os.makedirs(app_ml_dir, exist_ok=True)
     with open(os.path.join(app_ml_dir, "voice_classifier.pkl"), "wb") as f:
         pickle.dump(calibrated_clf, f)
@@ -298,44 +374,56 @@ def train_and_evaluate():
     metadata = {
         "model_name": best_model_name,
         "calibrated": True,
-        "calibration_method": "Platt Scaling (Sigmoid)",
+        "calibration_method": "Platt Scaling (Sigmoid, 5-fold CV on Train)",
+        "split_strategy": "speaker_and_corpus_disjoint",
+        "optimal_threshold": optimal_threshold,
+        "threshold_selection": {
+            "method": "Validation EER / F1 calibration",
+            "val_eer": val_eer,
+            "val_eer_threshold": eer_thresh,
+            "val_f1_optimal_threshold": f1_thresh,
+        },
         "feature_count": NUM_FEATURES,
         "feature_names": FEATURE_NAMES,
         "classes": CLASS_NAMES,
         "test_metrics": {
-            "accuracy": round(float(test_acc), 4),
-            "macro_precision": round(float(p_macro), 4),
-            "macro_recall": round(float(r_macro), 4),
-            "macro_f1": round(float(f1_macro), 4),
-            "confusion_matrix": cm.tolist(),
-            "per_class": per_class_metrics,
-            "false_positives": {
-                "human_falsely_flagged_as_ai": human_as_ai,
-                "ivr_falsely_flagged_as_ai": ivr_as_ai,
-                "ai_falsely_passed_as_human": ai_as_human
+            "accuracy_3class": round(float(test_acc_3), 4),
+            "macro_precision_3class": round(float(p_macro), 4),
+            "macro_recall_3class": round(float(r_macro), 4),
+            "macro_f1_3class": round(float(f1_macro), 4),
+            "confusion_matrix_3class": cm_3.tolist(),
+            "binary_ai_detection": {
+                "threshold": optimal_threshold,
+                "accuracy": round(float(bin_acc), 4),
+                "precision": round(float(bin_p), 4),
+                "recall": round(float(bin_r), 4),
+                "f1_score": round(float(bin_f1), 4),
+                "roc_auc": round(float(bin_auc), 4),
+                "eer": test_eer,
+                "eer_threshold": test_eer_t,
+                "fpr": round(float(fp / (fp + tn)) if (fp + tn) > 0 else 0.0, 4),
+                "fnr": round(float(fn / (fn + tp)) if (fn + tp) > 0 else 0.0, 4),
+                "confusion_matrix": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
             },
-            "uncertain_cases_test": uncertain_count
         },
         "model_comparison": comparison_results,
         "dataset_summary": {
-            "total_samples": len(y),
-            "train_samples": len(y_train),
-            "val_samples": len(y_val),
-            "test_samples": len(y_test),
-            "class_distribution": {
-                c_name: int(np.sum(y == i)) for i, c_name in enumerate(CLASS_NAMES)
-            }
+            "train_files": len(train_files),
+            "val_files": len(val_files),
+            "test_files": len(test_files),
+            "train_windows": int(len(y_train)),
+            "val_windows": int(len(y_val)),
+            "test_windows": int(len(y_test)),
         },
-        "training_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        "training_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
 
-    with open(METADATA_OUT, "w") as f:
+    with open(METADATA_OUT, "w", encoding="utf-8") as f:
+        json.dump(metadata, f, indent=2)
+    with open(os.path.join(app_ml_dir, "voice_model_metadata.json"), "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2)
 
-    with open(os.path.join(app_ml_dir, "voice_model_metadata.json"), "w") as f:
-        json.dump(metadata, f, indent=2)
-
-    logger.info(f"Model metadata successfully saved to {METADATA_OUT}.")
+    logger.info(f"Saved calibrated model & metadata to {app_ml_dir}")
     return metadata
 
 

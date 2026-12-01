@@ -3,7 +3,7 @@ try:
 except ImportError:
     class Document:  # type: ignore
         pass
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 from typing import Optional, List
 from datetime import datetime
 from enum import Enum
@@ -46,14 +46,23 @@ class CallLog(Document):
 
 
 class ThreatResult(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     call_log_id: str
     transcript: str
     is_deepfake: bool
     deepfake_confidence: float
+    detector_status: str = "unverified"
+    model_name: str = "none"
+    threshold: float = 0.5
+    windows_analyzed: int = 0
+    window_predictions: List[dict] = Field(default_factory=list)
+    suspicious_windows: List[dict] = Field(default_factory=list)
     urgency_detected: bool
     urgency_score: float
     urgency_phrases_found: List[str]
     overall_threat_score: float
+    scam_language_score: float = 0.0
+    voice_authenticity_status: str = "unverified"
     threat_level: ThreatLevel
     negotiator_strategy: str
     alert_required: bool
@@ -70,6 +79,7 @@ class ThreatResult(BaseModel):
 
 
 class VoiceDetectionResult(BaseModel):
+    model_config = ConfigDict(protected_namespaces=())
     is_ai_generated: bool
     is_pre_recorded: bool
     voice_type: str
@@ -80,6 +90,12 @@ class VoiceDetectionResult(BaseModel):
     acoustic_markers: List[str] = Field(default_factory=list)
     deepfake_confidence: float = 0.0
     deepfake_verified: bool = False
+    detector_status: str = "unverified"
+    model_name: str = "none"
+    threshold: float = 0.5
+    windows_analyzed: int = 0
+    window_predictions: List[dict] = Field(default_factory=list)
+    suspicious_windows: List[dict] = Field(default_factory=list)
     duration_seconds: float = 0.0
     sample_rate: int = 16000
     details: dict = Field(default_factory=dict)

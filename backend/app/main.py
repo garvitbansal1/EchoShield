@@ -81,9 +81,9 @@ async def ensure_db_and_routing_middleware(request, call_next):
 @app.on_event("startup")
 async def startup_event():
     global _db_initialized
-    # Initialize default deepfake ML model path if trained model checkpoint exists
+    # Initialize default deepfake ML model path only if DEEPFAKE_MODEL_PATH was not explicitly configured
     ml_ckpt = os.path.join(os.path.dirname(__file__), "ml", "voice_classifier.pkl")
-    if os.path.exists(ml_ckpt) and not os.environ.get("DEEPFAKE_MODEL_PATH"):
+    if os.path.exists(ml_ckpt) and "DEEPFAKE_MODEL_PATH" not in os.environ:
         os.environ["DEEPFAKE_MODEL_PATH"] = ml_ckpt
     try:
         await connect_db()

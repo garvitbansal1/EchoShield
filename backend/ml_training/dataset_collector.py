@@ -33,7 +33,7 @@ for d in [AI_DIR, IVR_DIR, HUMAN_DIR]:
 ssl_ctx = ssl.create_default_context()
 
 
-def collect_ai_voices(target_count=200):
+def collect_ai_voices(target_count=400):
     """Collect genuine AI-generated and cloned voice samples from ASVspoof 2015 and 2017 benchmarks."""
     logger.info("--- Collecting Class 1: AI-Generated / Cloned Voice Dataset ---")
     current_files = [f for f in os.listdir(AI_DIR) if f.endswith(".wav")]
@@ -41,15 +41,13 @@ def collect_ai_voices(target_count=200):
         logger.info(f"AI voice dataset already populated with {len(current_files)} samples.")
         return
 
-    saved = 0
+    saved = len(current_files)
     hf_sources = [
         "https://huggingface.co/datasets/DynamicSuperb/SpoofDetection_ASVspoof2015/resolve/main/data/test-00000-of-00001-4a252b1e92dc86af.parquet",
         "https://huggingface.co/datasets/DynamicSuperb/SpoofDetection_ASVspoof2017/resolve/main/data/test-00000-of-00001-e7ed034c56ededdd.parquet"
     ]
 
     for url in hf_sources:
-        if saved >= target_count:
-            break
         try:
             logger.info(f"Downloading benchmark partition from {url.split('/')[-1]}...")
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
@@ -60,10 +58,10 @@ def collect_ai_voices(target_count=200):
             logger.info(f"Found {len(spoofed)} spoofed/synthetic samples in partition.")
 
             for _, row in spoofed.iterrows():
-                if saved >= target_count:
-                    break
                 fname = f"ai_{row['file']}"
                 out_path = os.path.join(AI_DIR, fname)
+                if os.path.exists(out_path):
+                    continue
                 audio_entry = row['audio']
                 if isinstance(audio_entry, dict) and 'bytes' in audio_entry and audio_entry['bytes']:
                     with open(out_path, "wb") as f:
@@ -114,54 +112,74 @@ def collect_ivr_robocalls(target_count=200):
         logger.error(f"Failed to download/extract IVR soundpack: {e}")
 
 
-def collect_natural_human(target_count=200):
-    """Collect natural human speech samples from CMU Arctic corpus and authentic ASVspoof speech."""
+def collect_natural_human(target_count=620):
+    """Collect natural human speech samples from CMU Arctic multi-speaker corpus and authentic ASVspoof speech."""
     logger.info("--- Collecting Class 3: Natural Human Voice Dataset ---")
     current_files = [f for f in os.listdir(HUMAN_DIR) if f.endswith(".wav")]
     if len(current_files) >= target_count:
         logger.info(f"Natural human dataset already populated with {len(current_files)} samples.")
         return
 
-    saved = 0
+    saved = len(current_files)
 
-    # 1. Download authentic samples from ASVspoof 2017
-    try:
-        url17 = "https://huggingface.co/datasets/DynamicSuperb/SpoofDetection_ASVspoof2017/resolve/main/data/test-00000-of-00001-e7ed034c56ededdd.parquet"
-        req = urllib.request.Request(url17, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=60, context=ssl_ctx) as resp:
-            df17 = pd.read_parquet(io.BytesIO(resp.read()))
-        auth = df17[df17['label'] == 'authentic']
-        for _, row in auth.iterrows():
-            fname = f"human_asv_{row['file']}"
-            out_path = os.path.join(HUMAN_DIR, fname)
-            audio_entry = row['audio']
-            if isinstance(audio_entry, dict) and 'bytes' in audio_entry and audio_entry['bytes']:
-                with open(out_path, "wb") as f:
-                    f.write(audio_entry['bytes'])
-                saved += 1
-        logger.info(f"Added {saved} authentic speech samples from ASVspoof.")
-    except Exception as e:
-        logger.warning(f"Could not load ASVspoof authentic: {e}")
+    # 1. Download authentic samples from ASVspoof 2015 and 2017
+    asv_sources = [
+        ("human_asv15_", "https://huggingface.co/datasets/DynamicSuperb/SpoofDetection_ASVspoof2015/resolve/main/data/test-00000-of-00001-4a252b1e92dc86af.parquet"),
+        ("human_asv_", "https://huggingface.co/datasets/DynamicSuperb/SpoofDetection_ASVspoof2017/resolve/main/data/test-00000-of-00001-e7ed034c56ededdd.parquet"),
+    ]
+    for prefix, url in asv_sources:
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=60, context=ssl_ctx) as resp:
+                df = pd.read_parquet(io.BytesIO(resp.read()))
+            auth = df[df['label'] == 'authentic']
+            for _, row in auth.iterrows():
+                fname = f"{prefix}{row['file']}"
+                out_path = os.path.join(HUMAN_DIR, fname)
+                if os.path.exists(out_path):
+                    continue
+                audio_entry = row['audio']
+                if isinstance(audio_entry, dict) and 'bytes' in audio_entry and audio_entry['bytes']:
+                    with open(out_path, "wb") as f:
+                        f.write(audio_entry['bytes'])
+                    saved += 1
+            logger.info(f"Checked authentic speech samples from {prefix.strip('_')}.")
+        except Exception as e:
+            logger.warning(f"Could not load ASVspoof authentic ({prefix}): {e}")
 
-    # 2. Download natural speech from CMU Arctic (female: slt, male: bdl)
-    speakers = [("slt", "cmu_us_slt_arctic"), ("bdl", "cmu_us_bdl_arctic")]
-    needed_per_speaker = (target_count - saved + 1) // 2
+    # 2. Download natural speech from 6 CMU Arctic speakers (slt, bdl, rms, clb, jmk, awb)
+    speakers = [
+        ("slt", "cmu_us_slt_arctic", 100),
+        ("bdl", "cmu_us_bdl_arctic", 100),
+        ("rms", "cmu_us_rms_arctic", 80),
+        ("clb", "cmu_us_clb_arctic", 80),
+        ("jmk", "cmu_us_jmk_arctic", 80),
+        ("awb", "cmu_us_awb_arctic", 80),
+    ]
 
-    for spk_code, spk_dir in speakers:
-        logger.info(f"Fetching natural human speech for speaker '{spk_code}' from CMU Arctic...")
-        spk_saved = 0
-        for i in range(1, needed_per_speaker + 50):
-            if saved >= target_count or spk_saved >= needed_per_speaker:
+    for spk_code, spk_dir, spk_target in speakers:
+        existing_spk = len([
+            f for f in os.listdir(HUMAN_DIR)
+            if f.startswith(f"human_cmu_{spk_code}_") or f.startswith(f"human_exp_{spk_code}_")
+        ])
+        if existing_spk >= spk_target:
+            continue
+        logger.info(f"Fetching natural human speech for speaker '{spk_code}' from CMU Arctic (have {existing_spk}, target {spk_target})...")
+        spk_saved = existing_spk
+        for i in range(1, spk_target + 40):
+            if spk_saved >= spk_target:
                 break
             idx_str = f"a{i:04d}"
+            out_fname = f"human_cmu_{spk_code}_{idx_str}.wav"
+            out_path = os.path.join(HUMAN_DIR, out_fname)
+            if os.path.exists(out_path):
+                continue
             url = f"http://www.festvox.org/cmu_arctic/cmu_arctic/{spk_dir}/wav/arctic_{idx_str}.wav"
             try:
                 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
                 with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
                     wav_data = resp.read()
                 if len(wav_data) > 8000:
-                    out_fname = f"human_cmu_{spk_code}_{idx_str}.wav"
-                    out_path = os.path.join(HUMAN_DIR, out_fname)
                     with open(out_path, "wb") as out_f:
                         out_f.write(wav_data)
                     saved += 1
@@ -203,9 +221,9 @@ def validate_collected_datasets():
 
 
 if __name__ == "__main__":
-    collect_ai_voices(target_count=200)
-    collect_ivr_robocalls(target_count=200)
-    collect_natural_human(target_count=200)
+    collect_ai_voices(target_count=470)
+    collect_ivr_robocalls(target_count=300)
+    collect_natural_human(target_count=620)
     summary = validate_collected_datasets()
     print("\nDataset Collection Summary:", summary)
 

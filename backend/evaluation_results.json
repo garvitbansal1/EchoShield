@@ -1,0 +1,83 @@
+{
+  "evaluation_timestamp": "2026-12-01T15:25:53Z",
+  "split": "test",
+  "include_ivr_as_negative": false,
+  "model_name": "HistGradientBoosting",
+  "model_backend": "ml_pkl",
+  "model_path": "backend\\app\\ml\\voice_classifier.pkl",
+  "detector_status": "verified",
+  "skipped_samples": 0,
+  "metrics": {
+    "threshold": 0.4896,
+    "samples": 437,
+    "positive_spoof_samples": 198,
+    "negative_bonafide_samples": 239,
+    "accuracy": 0.6064,
+    "precision": 0.5542,
+    "recall": 0.6717,
+    "f1_score": 0.6073,
+    "roc_auc": 0.6574,
+    "eer": 0.3777,
+    "eer_threshold": 0.5244,
+    "false_positive_rate": 0.4477,
+    "false_negative_rate": 0.3283,
+    "confusion_matrix": {
+      "labels": [
+        "BONAFIDE_OR_NON_AI (0)",
+        "AI_SPOOF (1)"
+      ],
+      "matrix": [
+        [
+          132,
+          107
+        ],
+        [
+          65,
+          133
+        ]
+      ],
+      "tn": 132,
+      "fp": 107,
+      "fn": 65,
+      "tp": 133
+    }
+  },
+  "threshold_analysis": {
+    "active_threshold": 0.4896,
+    "eer_threshold": 0.5244,
+    "f1_optimal_threshold_on_split": 0.43,
+    "f1_at_optimal_threshold": 0.6275
+  },
+  "group_breakdown": {
+    "asv17_auth": {
+      "samples": 17,
+      "true_label": 0,
+      "mean_spoof_score": 0.4089,
+      "accuracy_at_threshold": 0.5882
+    },
+    "asv17_spoof": {
+      "samples": 183,
+      "true_label": 1,
+      "mean_spoof_score": 0.5438,
+      "accuracy_at_threshold": 0.6448
+    },
+    "cmu_awb": {
+      "samples": 80,
+      "true_label": 0,
+      "mean_spoof_score": 0.6428,
+      "accuracy_at_threshold": 0.15
+    },
+    "cmu_slt": {
+      "samples": 142,
+      "true_label": 0,
+      "mean_spoof_score": 0.3153,
+      "accuracy_at_threshold": 0.7746
+    },
+    "gtts_test": {
+      "samples": 15,
+      "true_label": 1,
+      "mean_spoof_score": 0.9734,
+      "accuracy_at_threshold": 1.0
+    }
+  }
+}

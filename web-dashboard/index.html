@@ -2316,12 +2316,15 @@ function renderAnalysisResult(d, targetId = 'analyze-result') {
   const humanAuthPct = d.human_authenticity_percentage !== undefined ? Number(d.human_authenticity_percentage).toFixed(1) : Math.max(0, 100 - Math.max(Number(aiVoicePct), Number(preRecPct))).toFixed(1);
   const voiceType = d.voice_type || (Number(aiVoicePct) >= 50 || d.is_deepfake ? "AI_GENERATED" : (Number(preRecPct) >= 50 ? "PRE_RECORDED" : "NATURAL_HUMAN"));
 
-  const isAi = (voiceType === 'AI_GENERATED') || (Number(aiVoicePct) >= 50.0) || Boolean(d.is_deepfake) || Boolean(d.is_ai_generated);
-  const isPr = (voiceType === 'PRE_RECORDED') || (Number(preRecPct) >= 50.0) || Boolean(d.is_pre_recorded);
-  const isUncertain = (voiceType === 'UNCERTAIN') || Boolean(d.is_uncertain);
+  const isUnverified = (d.detector_status === 'unverified') || (voiceType === 'UNVERIFIED');
+  const isAi = !isUnverified && ((voiceType === 'AI_GENERATED') || (Number(aiVoicePct) >= 50.0) || Boolean(d.is_deepfake) || Boolean(d.is_ai_generated));
+  const isPr = !isUnverified && ((voiceType === 'PRE_RECORDED') || (Number(preRecPct) >= 50.0) || Boolean(d.is_pre_recorded));
+  const isUncertain = !isUnverified && ((voiceType === 'UNCERTAIN') || Boolean(d.is_uncertain));
 
   let voiceBadge = '';
-  if (isAi) {
+  if (isUnverified) {
+    voiceBadge = `<span class="voice-badge-pill" style="background:rgba(255,183,3,0.14);border:1px solid #ffb703;color:#ffb703">⚠️ VOICE AUTHENTICITY UNVERIFIED</span>`;
+  } else if (isAi) {
     voiceBadge = `<span class="voice-badge-pill" style="background:rgba(255,0,85,0.18);border:1px solid #ff0055;color:#ff3366">🤖 AI-GENERATED SYNTHETIC VOICE (${aiVoicePct}%)</span>`;
   } else if (isPr) {
     voiceBadge = `<span class="voice-badge-pill" style="background:rgba(255,170,0,0.18);border:1px solid #ffaa00;color:#ffaa00">📼 PRE-RECORDED ROBOCALL (${preRecPct}%)</span>`;
@@ -3450,16 +3453,22 @@ function renderVoiceResult(data) {
   const prPct = (data.pre_recorded_percentage ?? 0).toFixed(1);
   const humanPct = (data.human_authenticity_percentage ?? 100).toFixed(1);
 
-  const isAi = (vType === 'AI_GENERATED') || (Number(aiPct) >= 50.0) || Boolean(data.is_ai_generated);
-  const isPr = (vType === 'PRE_RECORDED') || (Number(prPct) >= 50.0) || Boolean(data.is_pre_recorded);
-  const isUncertain = (vType === 'UNCERTAIN') || Boolean(data.is_uncertain);
+  const isUnverified = (data.detector_status === 'unverified') || (vType === 'UNVERIFIED');
+  const isAi = !isUnverified && ((vType === 'AI_GENERATED') || (Number(aiPct) >= 50.0) || Boolean(data.is_ai_generated));
+  const isPr = !isUnverified && ((vType === 'PRE_RECORDED') || (Number(prPct) >= 50.0) || Boolean(data.is_pre_recorded));
+  const isUncertain = !isUnverified && ((vType === 'UNCERTAIN') || Boolean(data.is_uncertain));
 
   let heroBadge = '';
   let heroColor = '#00ff88';
   let heroIcon = '👤';
   let heroTitle = 'AUTHENTIC NATURAL HUMAN VOICE';
 
-  if (isAi) {
+  if (isUnverified) {
+    heroColor = '#ffb703';
+    heroIcon = '⚠️';
+    heroTitle = 'VOICE AUTHENTICITY UNVERIFIED';
+    heroBadge = `<span class="voice-badge-pill" style="background:rgba(255,183,3,0.2);border:1px solid #ffb703;color:#ffb703;font-size:13px;padding:6px 14px">⚠️ DETECTOR UNVERIFIED (NO CHECKPOINT LOADED)</span>`;
+  } else if (isAi) {
     heroColor = '#ff0055';
     heroIcon = '🤖';
     heroTitle = 'AI-GENERATED SYNTHETIC VOICE';

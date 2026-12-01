@@ -365,45 +365,15 @@ def extract_features_from_audio(y: np.ndarray, sr: int = 16000) -> np.ndarray:
 
 
 def load_audio_normalized(file_path: Optional[str] = None, raw_bytes: Optional[bytes] = None, target_sr: int = 16000) -> Tuple[Optional[np.ndarray], int]:
-    """Load and normalize audio from path or byte stream."""
-    if SOUNDFILE_AVAILABLE:
-        try:
-            data, sr = sf.read(file_path or io.BytesIO(raw_bytes), dtype='float32')
-            if data.ndim > 1:
-                data = np.mean(data, axis=1)
-            if sr != target_sr and LIBROSA_AVAILABLE:
-                data = librosa.resample(data, orig_sr=sr, target_sr=target_sr)
-            return data.astype(np.float32), target_sr
-        except Exception:
-            pass
-
-    if LIBROSA_AVAILABLE:
-        try:
-            y, sr = librosa.load(file_path or io.BytesIO(raw_bytes), sr=target_sr, mono=True)
-            return y.astype(np.float32), target_sr
-        except Exception:
-            pass
-
-    # Built-in PCM parser fallback
-    data_bytes = raw_bytes
-    if not data_bytes and file_path and os.path.exists(file_path):
-        try:
-            with open(file_path, "rb") as f:
-                data_bytes = f.read()
-        except Exception:
-            pass
-
-    if data_bytes and len(data_bytes) >= 44:
-        try:
-            offset = 44 if data_bytes[:4] == b"RIFF" else 0
-            pcm = data_bytes[offset:]
-            if len(pcm) % 2 != 0:
-                pcm = pcm[:-1]
-            if len(pcm) >= 160:
-                y = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-                return y, target_sr
-        except Exception:
-            pass
-
-    return None, target_sr
+    """Load and normalize audio from path or byte stream using unified preprocessing."""
+    from app.ml.preprocessing import load_audio
+    y, sr, info = load_audio(
+        file_path=file_path,
+        audio_bytes=raw_bytes,
+        target_sr=target_sr,
+        normalize=True,
+    )
+    if y is None or not info.get("is_valid", False):
+        return None, sr
+    return y, sr
 

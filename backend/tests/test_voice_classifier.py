@@ -106,7 +106,9 @@ class TestVoiceClassifierML(unittest.TestCase):
         if not os.path.exists(human_dir):
             self.skipTest("Raw dataset not found")
 
-        cmu_files = [f for f in os.listdir(human_dir) if f.startswith("human_cmu_") and f.endswith(".wav")]
+        cmu_files = sorted([f for f in os.listdir(human_dir) if f.startswith(("human_cmu_slt_", "human_cmu_rms_", "human_cmu_bdl_")) and f.endswith(".wav")])
+        if not cmu_files:
+            cmu_files = sorted([f for f in os.listdir(human_dir) if f.startswith("human_cmu_") and f.endswith(".wav")])
         if not cmu_files:
             self.skipTest("No CMU Arctic voice samples available")
 

@@ -155,9 +155,71 @@ class TestAPIEndpoints(unittest.TestCase):
         self.assertIn("human_authenticity_percentage", data)
         self.assertIn("voice_verdict", data)
         self.assertIn("acoustic_markers", data)
+        self.assertIn("detector_status", data)
+        self.assertIn("model_name", data)
+        self.assertIn("threshold", data)
+        self.assertIn("windows_analyzed", data)
         self.assertIsInstance(data["ai_voice_percentage"], (int, float))
         self.assertGreaterEqual(data["ai_voice_percentage"], 0.0)
         self.assertLessEqual(data["ai_voice_percentage"], 100.0)
+
+    def test_analyze_and_stream_audio_response_structure_verified_and_unverified(self):
+        """/analyze-audio and /stream-audio must expose detector_status, model_name, threshold, and window fields."""
+        import numpy as np
+        import scipy.io.wavfile as wav
+        import app.services.deepfake_detector as df_service
+
+        headers = self._get_auth_headers()
+        sr = 16000
+        t = np.linspace(0, 4.5, int(sr * 4.5), endpoint=False)
+        tone = (np.sin(2 * np.pi * 220 * t) * 32767 * 0.4).astype(np.int16)
+        buf = io.BytesIO()
+        wav.write(buf, sr, tone)
+        wav_bytes = buf.getvalue()
+
+        # 1. Unverified mode when no checkpoint configured
+        orig_path = os.environ.pop("DEEPFAKE_MODEL_PATH", None)
+        df_service.reset_detector_cache()
+        try:
+            res_unv = self.client.post(
+                "/analyze-audio",
+                files={"audio": ("test.wav", wav_bytes, "audio/wav")},
+                data={"transcript": "Hello, confirming our meeting tomorrow."},
+                headers=headers,
+            )
+            self.assertEqual(res_unv.status_code, 200)
+            d_unv = res_unv.json()
+            self.assertEqual(d_unv["detector_status"], "unverified")
+            self.assertFalse(d_unv["deepfake_verified"])
+            self.assertFalse(d_unv["is_deepfake"])
+            self.assertEqual(d_unv["deepfake_confidence"], 0.0)
+            self.assertEqual(d_unv["voice_authenticity_status"], "unverified")
+
+            # 2. Verified mode with trained .pkl checkpoint
+            pkl_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app", "ml", "voice_classifier.pkl"))
+            if os.path.exists(pkl_path):
+                os.environ["DEEPFAKE_MODEL_PATH"] = pkl_path
+                df_service.reset_detector_cache()
+                res_ver = self.client.post(
+                    "/stream-audio",
+                    files={"audio": ("chunk.wav", wav_bytes, "audio/wav")},
+                    data={"transcript": "Hello, confirming our meeting tomorrow."},
+                    headers=headers,
+                )
+                self.assertEqual(res_ver.status_code, 200)
+                d_ver = res_ver.json()
+                self.assertEqual(d_ver["detector_status"], "verified")
+                self.assertTrue(d_ver["deepfake_verified"])
+                self.assertIn("model_name", d_ver)
+                self.assertIn("threshold", d_ver)
+                self.assertGreaterEqual(d_ver["windows_analyzed"], 2)
+                self.assertEqual(len(d_ver["window_predictions"]), d_ver["windows_analyzed"])
+        finally:
+            df_service.reset_detector_cache()
+            if orig_path is not None:
+                os.environ["DEEPFAKE_MODEL_PATH"] = orig_path
+            else:
+                os.environ.pop("DEEPFAKE_MODEL_PATH", None)
 
 
 if __name__ == "__main__":

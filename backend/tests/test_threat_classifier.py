@@ -13,19 +13,33 @@ from app.models.call_log import ThreatLevel
 class TestThreatClassifier(unittest.TestCase):
 
     def test_unverified_deepfake_does_not_dilute_scam_score(self):
-        """When deepfake detection is unverified, scam score must not be penalized."""
+        """When deepfake detection is unverified, scam score must not be penalized or inflated."""
         result = classify_threat(
-            deepfake_confidence=0.0,
-            is_deepfake=False,
+            deepfake_confidence=0.99,
+            is_deepfake=True,
             urgency_score=0.95,
             urgency_detected=True,
             deepfake_verified=False,
             tactics_detected=["Legal Intimidation", "Urgent Financial Coercion"],
         )
         self.assertEqual(result["overall_score"], 0.95)
+        self.assertEqual(result["scam_language_score"], 0.95)
+        self.assertIsNone(result["voice_authenticity_score"])
+        self.assertEqual(result["voice_authenticity_status"], "unverified")
         self.assertEqual(result["threat_level"], ThreatLevel.CRITICAL)
         self.assertTrue(result["alert_required"])
         self.assertIn("Voice authenticity: unverified", result["threat_factors"][1])
+
+        benign_unverified = classify_threat(
+            deepfake_confidence=0.99,
+            is_deepfake=True,
+            urgency_score=0.0,
+            urgency_detected=False,
+            deepfake_verified=False,
+            tactics_detected=[],
+        )
+        self.assertEqual(benign_unverified["overall_score"], 0.0)
+        self.assertEqual(benign_unverified["threat_level"], ThreatLevel.LOW)
 
     def test_verified_deepfake_escalation_with_scam(self):
         """Verified deepfake combined with scam tactics escalates to CRITICAL."""

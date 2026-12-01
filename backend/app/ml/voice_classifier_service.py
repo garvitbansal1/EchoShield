@@ -108,8 +108,8 @@ def classify_voice_audio(
     """
     model, scaler, metadata = load_voice_model()
 
-    # Load and normalize audio
-    y, sr, info = load_audio(file_path=file_path, audio_bytes=audio_bytes, target_sr=16000)
+    # Load and normalize audio using unified preprocessing
+    y, sr, info = load_audio(file_path=file_path, audio_bytes=audio_bytes, target_sr=16000, normalize=True)
 
     # Empty or silent audio handling
     if y is None or not info.get("is_valid", False) or info.get("is_silent", True):
@@ -161,8 +161,8 @@ def classify_voice_audio(
         }
 
     try:
-        # Segment audio into overlapping windows
-        segments = segment_audio(y, sr=sr, segment_duration=3.0, hop_duration=2.0)
+        # Segment audio into overlapping windows (3.0s, 1.5s hop matching training & evaluation)
+        segments = segment_audio(y, sr=sr, segment_duration=3.0, hop_duration=1.5)
         segment_probs_list = []
         segment_weights = []
         segment_details = []
@@ -209,38 +209,30 @@ def classify_voice_audio(
         top2_ai = float(np.mean(np.sort(seg_matrix[:, 0])[-min(2, len(seg_matrix)):])) if len(segments) > 0 else max_seg_ai
         top2_ivr = float(np.mean(np.sort(seg_matrix[:, 1])[-min(2, len(seg_matrix)):])) if len(segments) > 0 else max_seg_ivr
 
-        # Composite AI score: combine speech-weighted average with top energetic segments
-        composite_ai = max(float(weighted_probs[0]), 0.60 * top2_ai + 0.40 * float(weighted_probs[0]))
-        composite_ivr = max(float(weighted_probs[1]), 0.60 * top2_ivr + 0.40 * float(weighted_probs[1]))
-
-        # Re-balance probabilities preserving calibrated distribution
-        if composite_ai >= 0.50 or (max_seg_ai >= 0.65 and composite_ai >= 0.40):
-            p_ai = composite_ai
-            rem = max(0.0, 1.0 - p_ai)
-            sum_other = float(weighted_probs[1] + weighted_probs[2]) + 1e-6
-            p_ivr = rem * (float(weighted_probs[1]) / sum_other)
-            p_human = rem * (float(weighted_probs[2]) / sum_other)
-        elif composite_ivr >= 0.50 or (max_seg_ivr >= 0.70 and composite_ivr >= 0.40):
-            p_ivr = composite_ivr
-            rem = max(0.0, 1.0 - p_ivr)
-            sum_other = float(weighted_probs[0] + weighted_probs[2]) + 1e-6
-            p_ai = rem * (float(weighted_probs[0]) / sum_other)
-            p_human = rem * (float(weighted_probs[2]) / sum_other)
-        else:
-            p_ai = float(weighted_probs[0])
-            p_ivr = float(weighted_probs[1])
-            p_human = float(weighted_probs[2])
+        p_ai = float(weighted_probs[0])
+        p_ivr = float(weighted_probs[1])
+        p_human = float(weighted_probs[2])
 
         ai_pct = round(p_ai * 100.0, 1)
         ivr_pct = round(p_ivr * 100.0, 1)
         human_pct = round(p_human * 100.0, 1)
 
-        # Decision logic with confidence calibration & uncertainty
+        # Threshold from DEEPFAKE_THRESHOLD env var, model metadata optimal_threshold, or 0.50
+        env_thr = os.getenv("DEEPFAKE_THRESHOLD", "").strip()
+        if env_thr:
+            try:
+                ai_threshold = max(0.0, min(1.0, float(env_thr)))
+            except ValueError:
+                ai_threshold = float(metadata.get("optimal_threshold", 0.50)) if metadata else 0.50
+        else:
+            ai_threshold = float(metadata.get("optimal_threshold", 0.50)) if metadata else 0.50
+
+        # Decision logic with calibrated threshold
         is_uncertain = False
-        if p_ai >= 0.45 or (max_seg_ai >= 0.65 and p_ai >= 0.35):
+        if p_ai >= ai_threshold:
             voice_type = "AI_GENERATED"
             top_prob = p_ai
-        elif p_ivr >= 0.50 or (max_seg_ivr >= 0.70 and p_ivr >= 0.35):
+        elif p_ivr >= 0.50:
             voice_type = "PRE_RECORDED"
             top_prob = p_ivr
         elif p_human >= 0.50:
