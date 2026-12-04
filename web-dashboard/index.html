@@ -2830,9 +2830,11 @@ async function transcribeAudioInBrowser(samples16k, onStatus) {
   // Using task="translate" on Whisper-base produces clean English even for noisy Hindi phone audio
   // while keeping spoken English verbatim, avoiding slow/garbled phonetic transliteration.
   const result = await transcriber(sttSamples, {
-    chunk_length_s: 30,
-    stride_length_s: 5,
+    chunk_length_s: 25,
+    stride_length_s: 4,
     task: 'translate',
+    condition_on_previous_text: false,
+    no_repeat_ngram_size: 3,
   });
   return (result && result.text ? result.text : '').trim();
 }
