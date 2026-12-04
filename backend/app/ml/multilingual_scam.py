@@ -248,14 +248,24 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         (r"डिजिटल\s*अरेस्ट", 0.95, "Digital Arrest Scam (Hindi)"),
         (
             r"(?:पुलिस|सीबीआई|क्राइम\s*ब्रांच|साइबर\s*(?:क्राइम|सेल)|कस्टम|नारकोटिक्स|ईडी|इनकम\s*टैक्स|आरबीआई|अदालत|कोर्ट)\s*"
-            r"(?:से\s*बोल\s*रहा|अधिकारी|इंस्पेक्टर|का\s*(?:केस|नोटिस|वारंट)|द्वारा)",
+            r"(?:से\s*बोल\s*रहा|विभाग\s*से|अधिकारी|इंस्पेक्टर|का\s*(?:केस|नोटिस|वारंट)|द्वारा)",
             0.85,
             "Police / CBI / Gov Impersonation (Hindi)",
         ),
         (
-            r"(?:गिरफ्तार(?:ी)?|वारंट\s*(?:जारी|निकला)|एफआईआर|केस\s*दर्ज|मनी\s*लॉन्ड्रिंग|अवैध\s*पार्सल|ड्रग्स\s*पार्सल|जेल\s*(?:जाना|भेज))",
+            r"(?:मैं\s*)?(?:इंस्पेक्टर|सब[- ]?इंस्पेक्टर|अधिकारी|ऑफिसर|डीएसपी|एसपी|एसीपी|कमिश्रर).{0,40}"
+            r"(?:बोल\s*रहा|पुलिस\s*विभाग|विभाग\s*से|से\s*बात\s*कर\s*रहा)",
+            0.88,
+            "Police / Officer Impersonation (Hindi)",
+        ),
+        (
+            r"(?:गिरफ्तार(?:ी)?|वारंट\s*(?:जारी|निकला)|एफआईआर|केस\s*दर्ज|(?:गंभीर\s*)?शिकायत\s*दर्ज|"
+            r"जांच\s*के\s*दायरे\s*में|मनी\s*लॉन्ड्रिंग|अवैध\s*पार्सल|ड्रग्स\s*पार्सल|"
+            r"(?:पुलिस\s*स्टेशन|थाने)\s*(?:बुलाया\s*जा\s*सकता|आना\s*होगा)|"
+            r"कानूनी\s*कार्रवाई\s*(?:हो\s*सकती|शुरू|की\s*जाएगी)|आपके\s*खिलाफ\s*कार्रवाई|"
+            r"(?:लंबे\s*समय\s*तक\s*)?जेल\s*(?:में\s*(?:भी\s*)?जाना\s*पड़\s*सकता|जाना|भेज))",
             0.90,
-            "Legal Intimidation / Warrant Threat (Hindi)",
+            "Legal Intimidation / Warrant & Jail Threat (Hindi)",
         ),
         # Hinglish Police / CBI / ED / Customs / Digital Arrest
         (
@@ -265,12 +275,13 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         ),
         (
             r"\b(?:police|cbi|crime\s+branch|cyber\s*(?:crime|cell)|customs?|narcotics|ed|enforcement\s+directorate|income\s+tax|court|judge|inspector)\b"
-            r".{0,55}\b(?:bol\s+raha|case|fir|warrant|notice|investigation|money\s+laundering|parcel|drugs|arrest|giraftar)\b",
+            r".{0,55}\b(?:bol\s+raha|police\s+vibhag|department\s+se|case|fir|warrant|notice|investigation|money\s+laundering|parcel|drugs|arrest|giraftar)\b",
             0.90,
             "Police / CBI / Gov Impersonation (Hinglish)",
         ),
         (
-            r"\b(?:arrest\s+warrant|non[- ]bailable\s+warrant|giraftar(?:i)?|fir\s+darj|case\s+register(?:ed)?|money\s+laundering|illegal\s+parcel)\b",
+            r"\b(?:arrest\s+warrant|non[- ]bailable\s+warrant|giraftar(?:i)?|fir\s+darj|shikayat\s+darj|case\s+register(?:ed)?|"
+            r"kanooni\s+karwai|karwai\s+ho\s+sakti|police\s+station\s+bulaya|jail\s+(?:mein\s+)?jana\s+pad\s+sakta|money\s+laundering|illegal\s+parcel)\b",
             0.90,
             "Legal Intimidation (Hinglish)",
         ),
@@ -282,7 +293,8 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         (r"\b(?:gift\s+card|google\s+play|itunes|apple\s+gift|target\s+card|steam\s+card)\s+(?:payment|pay|code)\b", 0.90, "Gift Card Demands"),
         # Devanagari Hindi financial coercion & UPI demands
         (
-            r"(?:तुरंत|अभी|फौरन|जल्दी|इसी\s*वक्त).{0,30}(?:पैसे|रुपये|राशि|पेमेंट|अमाउंट|रकम).{0,25}(?:भेज(?:ो|िए|ें)|ट्रांसफर\s*कर(?:ो|ें)|जमा\s*कर(?:ो|ें)|द(?:ो|ीजिए)|पे\s*कर(?:ो|ें))",
+            r"(?:तुरंत|अभी|फौरन|जल्द\s*से\s*जल्द|जल्दी|इसी\s*वक्त|हमारे\s*पास).{0,35}(?:पैसे|रुपये|राशि|पेमेंट|अमाउंट|रकम).{0,25}"
+            r"(?:भेज(?:ो|िए|ें|ने\s*होंगे|ने\s*पड़ेंगे|दें|दो|दीजिए)|ट्रांसफर\s*कर(?:ो|ें|िए|ने\s*होंगे|दें|दीजिए)|जमा\s*कर(?:ो|ें|िए|ने\s*होंगे|दें|दीजिए)|द(?:ो|ीजिए|ेने\s*होंगे)|पे\s*कर(?:ो|ें))",
             0.92,
             "Urgent Financial Coercion (Hindi)",
         ),
@@ -298,8 +310,8 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         ),
         # Hinglish financial coercion & UPI demands
         (
-            r"\b(?:turant|abhi|jaldi|fauran|immediately|isi\s+waqt)\b.{0,30}\b(?:paise|rupaye|rupees|amount|payment|fund|money)\b.{0,25}"
-            r"\b(?:bhej(?:o|iye)|transfer\s*kar(?:o|iye)|send\s*kar(?:o|iye)|jama\s*kar(?:o|iye)|pay\s*kar(?:o|iye)|daal(?:o|iye))\b",
+            r"\b(?:turant|abhi|jald\s+se\s+jald|jaldi|fauran|immediately|isi\s+waqt|hamare\s+paas)\b.{0,35}\b(?:paise|rupaye|rupees|amount|payment|fund|money)\b.{0,25}"
+            r"\b(?:bhej(?:o|iye|na|ne\s+honge|ne\s+padenge|de|den|do|dijiye)|transfer\s*kar(?:o|iye)|send\s*kar(?:o|iye)|jama\s*kar(?:o|iye)|pay\s*kar(?:o|iye)|daal(?:o|iye))\b",
             0.92,
             "Urgent Financial Coercion (Hinglish)",
         ),
@@ -345,13 +357,14 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         (r"\b(?:final\s+(?:notice|warning)|immediate\s+(?:action|payment)|last\s+chance|within\s+\d+\s+(?:minutes?|hours?))\b", 0.55, "Artificial Deadline / Urgency"),
         (r"\b(?:act\s+now|urgent\s+(?:action|matter))\b", 0.40, "Urgency Language"),
         # Devanagari Hindi
-        (r"(?:फोन|कॉल)\s*(?:मत|नहीं|ना)\s*(?:काटना|काटें|काटिए|डिसकनेक्ट\s*करें)", 0.80, "Call Retention Pressure (Hindi)"),
-        (r"(?:अगले\s*\d+\s*(?:मिनट|घंटे)|आज\s*रात\s*तक|इसी\s*वक्त|आखिरी\s*मौका|अंतिम\s*चेतावनी)", 0.65, "Artificial Deadline (Hindi)"),
-        (r"(?:तुरंत|फौरन|जल्दी\s*से|अभी\s*के\s*अभी)", 0.35, "Urgency Pressure (Hindi)"),
+        (r"(?:फोन|कॉल)\s*(?:मत|नहीं|ना)\s*(?:काटना|काटें|काटिए(?:गा)?|रखना|रखिए(?:गा)?|डिसकनेक्ट\s*कर(?:ें|ना))", 0.80, "Call Retention Pressure (Hindi)"),
+        (r"(?:अगले\s*\d+\s*(?:मिनट|घंटे)|आज\s*रात\s*तक|इसी\s*वक्त|आखिरी\s*(?:मौका|बार\s*(?:समझा|चेतावनी|कह))|अंतिम\s*चेतावनी|चेतावनी\s*नहीं\s*दी|बहुत\s*कम\s*(?:वक्त|समय)\s*है)", 0.68, "Artificial Deadline / Final Warning (Hindi)"),
+        (r"(?:वरना\s*मामला\s*आगे\s*बढ़\s*जाएगा|रोकना\s*हमारे\s*हाथ\s*में\s*नहीं|कोई\s*सिफारिश.{0,20}काम\s*नहीं\s*आएगी)", 0.65, "Escalation / Panic Pressure (Hindi)"),
+        (r"(?:तुरंत|फौरन|जल्द\s*से\s*जल्द|जल्दी\s*से|अभी\s*के\s*अभी)", 0.35, "Urgency Pressure (Hindi)"),
         # Hinglish
-        (r"\b(?:phone|call)\s+(?:mat\s+katna|disconnect\s+mat\s+karna|cut\s+mat\s+karo|hold\s+rakho)\b", 0.80, "Call Retention Pressure (Hinglish)"),
-        (r"\b(?:agle\s+\d+\s*(?:minute|min|ghante|hours?)|within\s+\d+\s*(?:minute|min|ghante|hours?)|akhri\s+mauka|last\s+chance|final\s+warning|isi\s+waqt)\b", 0.62, "Artificial Deadline (Hinglish)"),
-        (r"\b(?:turant|fauran|abhi\s+ke\s+abhi)\b", 0.35, "Urgency Pressure (Hinglish)"),
+        (r"\b(?:phone|call)\s+(?:mat\s+katna|mat\s+katiyega|disconnect\s+mat\s+karna|cut\s+mat\s+karo|hold\s+rakho)\b", 0.80, "Call Retention Pressure (Hinglish)"),
+        (r"\b(?:agle\s+\d+\s*(?:minute|min|ghante|hours?)|within\s+\d+\s*(?:minute|min|ghante|hours?)|akhri\s+(?:mauka|baar)|aakhri\s+(?:mauka|baar)|last\s+chance|final\s+warning|bahut\s+kam\s+waqt|isi\s+waqt)\b", 0.65, "Artificial Deadline / Final Warning (Hinglish)"),
+        (r"\b(?:turant|fauran|jald\s+se\s+jald|abhi\s+ke\s+abhi)\b", 0.35, "Urgency Pressure (Hinglish)"),
     ],
     "SECRECY_ISOLATION": [
         # English

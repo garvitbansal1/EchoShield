@@ -181,6 +181,36 @@ class TestScamAndNLPDetector(unittest.TestCase):
         self.assertEqual(score_to_classification(0.65), "High Risk")
         self.assertEqual(score_to_classification(0.85), "Critical")
 
+    def test_real_hindi_police_extortion_scam_and_benign_peers(self):
+        """Police impersonation extortion with jail threats and urgent payment must score Critical without flagging benign police/money talk."""
+        extortion_hi = (
+            "हेलो। सुनिए, मैं इंस्पेक्टर शर्मा बोल रहा हूँ पुलिस विभाग से। "
+            "मेरी बात आप ध्यान से सुनिए और बीच में फोन मत काटिएगा। "
+            "आपके नाम से एक गंभीर शिकायत दर्ज हुई है, इस मामले की फाइल हमारे पास पहुँच चुकी है। "
+            "अगर आपने अभी सहयोग नहीं किया तो आपको पुलिस स्टेशन बुलाया जा सकता है और आगे कानूनी कार्रवाई हो सकती है "
+            "और आपको लंबे समय तक जेल में भी जाना पड़ सकता है। "
+            "तो मैं आपको आखिरी बार समझा रहा हूँ, आपको तुरंत पैसे भेजने होंगे वरना मामला आगे बढ़ जाएगा। "
+            "आपके पास सोचने के लिए बहुत कम वक्त है, जल्द से जल्द हमारे पास पैसे भेज दीजिए।"
+        )
+        res = asyncio.run(detect_scam_tactics(extortion_hi))
+        self.assertTrue(res["urgency_detected"])
+        self.assertEqual(res["scam_classification"], "Critical")
+        self.assertGreaterEqual(res["urgency_score"], 0.90)
+        self.assertGreater(res["urgency_breakdown"]["threatening_language"], 0.0)
+        self.assertGreater(res["urgency_breakdown"]["financial_pressure"], 0.0)
+        self.assertGreater(res["urgency_breakdown"]["artificial_deadlines"], 0.0)
+
+        # Benign Hindi mentions of police, friend asking for lunch money, or non-predatory "as soon as possible"
+        benign_hi_peers = [
+            "भाई कल के डिनर के पैसे भेज देना, मेरा यूपीआई नंबर वही है।",
+            "मेरे चाचा पुलिस विभाग में हैं, कल उनकी ड्यूटी स्टेशन पर है।",
+            "कृपया कल की मीटिंग की रिपोर्ट जल्द से जल्द भेज दीजिए, धन्यवाद।",
+        ]
+        for benign in benign_hi_peers:
+            b_res = asyncio.run(detect_scam_tactics(benign))
+            self.assertFalse(b_res["urgency_detected"], f"False positive on benign Hindi peer text: {benign} -> {b_res}")
+            self.assertEqual(b_res["scam_classification"], "Normal")
+
 
 if __name__ == "__main__":
     unittest.main()
