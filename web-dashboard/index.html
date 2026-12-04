@@ -2303,12 +2303,25 @@ async function analyzeText() {
   }
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function renderAnalysisResult(d, targetId = 'analyze-result') {
   const lvl = d.threat_level || 'LOW';
   const score = ((d.overall_threat_score || 0) * 100).toFixed(0);
   const color = levelColor(lvl);
   const urgScore = ((d.urgency_score || 0) * 100).toFixed(0);
   const dfScore = ((d.deepfake_confidence || 0) * 100).toFixed(0);
+  const scamCls = d.scam_classification || (lvl === 'CRITICAL' ? 'Critical' : (lvl === 'HIGH' ? 'High Risk' : (lvl === 'MEDIUM' ? 'Suspicious' : 'Normal')));
+  const langs = Array.isArray(d.detected_languages) && d.detected_languages.length
+    ? d.detected_languages.map(l => escapeHtml(String(l).toUpperCase())).join(' / ')
+    : '';
 
   // Precision AI & Pre-recorded metrics
   const aiVoicePct = d.ai_voice_percentage !== undefined ? Number(d.ai_voice_percentage).toFixed(1) : (dfScore > 0 ? dfScore : "0.0");
@@ -2334,20 +2347,46 @@ function renderAnalysisResult(d, targetId = 'analyze-result') {
     voiceBadge = `<span class="voice-badge-pill" style="background:rgba(0,255,136,0.12);border:1px solid #00ff88;color:#00ff88">👤 AUTHENTIC NATURAL HUMAN (${humanAuthPct}%)</span>`;
   }
 
+  const tactics = (d.tactics_detected || []).map(t =>
+    `<span style="background:rgba(255,170,0,.12);border:1px solid rgba(255,170,0,.3);border-radius:5px;padding:2px 8px;font-size:11px;color:#ffaa00;margin:2px;display:inline-block">⚠️ ${escapeHtml(t)}</span>`
+  ).join('');
+
   const phrases = (d.urgency_phrases_found || []).map(p =>
-    `<span style="background:rgba(255,0,85,.1);border:1px solid rgba(255,0,85,.2);border-radius:5px;padding:2px 8px;font-size:11px;color:var(--red);margin:2px;display:inline-block">${p}</span>`
+    `<span style="background:rgba(255,0,85,.1);border:1px solid rgba(255,0,85,.2);border-radius:5px;padding:2px 8px;font-size:11px;color:var(--red);margin:2px;display:inline-block">${escapeHtml(p)}</span>`
   ).join('');
 
   const markers = (d.acoustic_markers || []).map(m =>
-    `<span style="background:rgba(0,245,255,.08);border:1px solid rgba(0,245,255,.2);border-radius:5px;padding:2px 8px;font-size:11px;color:var(--cyan);margin:2px;display:inline-block">🔬 ${m}</span>`
+    `<span style="background:rgba(0,245,255,.08);border:1px solid rgba(0,245,255,.2);border-radius:5px;padding:2px 8px;font-size:11px;color:var(--cyan);margin:2px;display:inline-block">🔬 ${escapeHtml(m)}</span>`
   ).join('');
+
+  const breakdownLabels = {
+    threatening_language: 'Threatening Language',
+    financial_pressure: 'Financial Pressure',
+    artificial_deadlines: 'Artificial Deadlines',
+    panic_creation: 'Panic Creation',
+    coercive_instructions: 'Coercive Instructions',
+    confidential_info_requests: 'Credential Requests',
+    isolation_attempts: 'Secrecy / Isolation'
+  };
+  const breakdownItems = Object.entries(d.urgency_breakdown || {})
+    .filter(([, val]) => Number(val) > 0)
+    .map(([key, val]) => {
+      const pct = Math.round(Number(val) * 100);
+      return `<div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-dim);margin-bottom:3px"><span>${breakdownLabels[key] || escapeHtml(key)}</span><span style="color:#fff;font-weight:600">${pct}%</span></div>`;
+    }).join('');
+
+  const transcriptHtml = d.transcript ? `
+    <div style="margin-bottom:16px;padding:10px 12px;background:rgba(255,255,255,0.03);border:1px solid var(--border);border-radius:8px">
+      <div style="font-size:10px;color:var(--cyan);letter-spacing:.08em;margin-bottom:4px;font-weight:700">TRANSCRIPT ANALYZED ${langs ? `(${langs})` : ''}</div>
+      <div style="font-size:12px;color:#e2e8f0;line-height:1.55;max-height:130px;overflow-y:auto;word-break:break-word">${escapeHtml(d.transcript)}</div>
+    </div>` : '';
 
   document.getElementById(targetId).innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:20px">
-      <div style="display:flex;align-items:center;gap:12px">
-        <span class="badge badge-${lvl.toLowerCase()}" style="font-size:14px;padding:6px 14px">${lvl}</span>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <span class="badge badge-${lvl.toLowerCase()}" style="font-size:14px;padding:6px 14px">${escapeHtml(lvl)}</span>
         <span style="font-size:22px;font-weight:700;color:${color}">${score}%</span>
-        <span style="font-size:12px;color:var(--text-dim)">overall threat</span>
+        <span style="font-size:12px;color:var(--text-dim)">overall threat • <strong style="color:${color}">${escapeHtml(scamCls)}</strong></span>
       </div>
       <div>${voiceBadge}</div>
     </div>
@@ -2356,7 +2395,7 @@ function renderAnalysisResult(d, targetId = 'analyze-result') {
     <div class="voice-meter-wrap">
       <div style="font-size:11px;color:var(--cyan);font-weight:700;letter-spacing:.08em;margin-bottom:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px">
         <span>VOICE AUTHENTICITY ANALYSIS</span>
-        <span style="color:#fff">${d.voice_verdict || (voiceType === 'AI_GENERATED' ? 'Synthetic Voice Detected' : 'Acoustic Verification Complete')}</span>
+        <span style="color:#fff">${escapeHtml(d.voice_verdict || (voiceType === 'AI_GENERATED' ? 'Synthetic Voice Detected' : 'Acoustic Verification Complete'))}</span>
       </div>
 
       <div style="margin-bottom:12px">
@@ -2390,13 +2429,21 @@ function renderAnalysisResult(d, targetId = 'analyze-result') {
       </div>` : ''}
     </div>
 
+    ${transcriptHtml}
+
     <div style="margin-bottom:16px">
       <div style="font-size:11px;color:var(--text-dim);letter-spacing:.08em;margin-bottom:6px">URGENCY SCORE</div>
       <div style="display:flex;align-items:center;gap:10px">
         <div class="result-bar" style="flex:1"><div class="result-bar-fill" style="width:${urgScore}%;background:var(--red)"></div></div>
         <span style="font-size:13px;color:var(--red);font-weight:600;width:36px">${urgScore}%</span>
       </div>
+      ${breakdownItems ? `<div style="margin-top:8px;padding:8px 10px;background:rgba(255,0,85,0.05);border:1px solid rgba(255,0,85,0.15);border-radius:6px">${breakdownItems}</div>` : ''}
     </div>
+
+    ${tactics ? `<div style="margin-bottom:16px">
+      <div style="font-size:11px;color:var(--text-dim);letter-spacing:.08em;margin-bottom:8px">DETECTED SCAM TACTICS</div>
+      <div>${tactics}</div>
+    </div>` : ''}
 
     ${phrases ? `<div style="margin-bottom:16px">
       <div style="font-size:11px;color:var(--text-dim);letter-spacing:.08em;margin-bottom:8px">DETECTED RED FLAGS</div>
@@ -2405,7 +2452,7 @@ function renderAnalysisResult(d, targetId = 'analyze-result') {
 
     <div class="strategy-box">
       <span class="bot-label">🤖 AI NEGOTIATOR STRATEGY</span>
-      ${d.negotiator_strategy || 'No strategy needed for this threat level.'}
+      ${escapeHtml(d.negotiator_strategy || 'No strategy needed for this threat level.')}
     </div>
   `;
 }
@@ -2662,6 +2709,164 @@ function buildClientThreatAssessment(text) {
   };
 }
 
+function isTranscriptMissingOrPlaceholder(t) {
+  const s = String(t || '').trim();
+  if (!s) return true;
+  return (
+    s.startsWith('[Transcription unavailable') ||
+    s.startsWith('[Audio recording received') ||
+    s.startsWith('[No speech detected') ||
+    s.startsWith('[Uploaded recording:')
+  );
+}
+
+async function decodeAudioToMono16k(file) {
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return null;
+  const ctx = new AudioCtx();
+  try {
+    const arrayBuffer = await file.arrayBuffer();
+    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+    const targetRate = 16000;
+    const duration = audioBuffer.duration;
+    const length = Math.max(1, Math.ceil(duration * targetRate));
+    const offlineCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, length, targetRate);
+    const source = offlineCtx.createBufferSource();
+
+    // Downmix multi-channel audio to mono before resampling
+    const monoBuffer = offlineCtx.createBuffer(1, audioBuffer.length, audioBuffer.sampleRate);
+    const out = monoBuffer.getChannelData(0);
+    const numCh = audioBuffer.numberOfChannels || 1;
+    for (let ch = 0; ch < numCh; ch++) {
+      const chData = audioBuffer.getChannelData(ch);
+      for (let i = 0; i < chData.length; i++) {
+        out[i] += chData[i] / numCh;
+      }
+    }
+    source.buffer = monoBuffer;
+    source.connect(offlineCtx.destination);
+    source.start(0);
+    const rendered = await offlineCtx.startRendering();
+    return rendered.getChannelData(0);
+  } finally {
+    try { await ctx.close(); } catch (e) {}
+  }
+}
+
+function encodeFloat32WavBlob(samples, sampleRate = 16000, maxSeconds = 110) {
+  const cappedLen = maxSeconds ? Math.min(samples.length, Math.floor(sampleRate * maxSeconds)) : samples.length;
+  const buffer = new ArrayBuffer(44 + cappedLen * 2);
+  const view = new DataView(buffer);
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + cappedLen * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, cappedLen * 2, true);
+  let offset = 44;
+  for (let i = 0; i < cappedLen; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
+}
+
+let __echoShieldAsrPromise = null;
+async function transcribeAudioInBrowser(samples16k, onStatus) {
+  if (!samples16k || samples16k.length < 1600) return '';
+  if (!__echoShieldAsrPromise) {
+    __echoShieldAsrPromise = (async () => {
+      if (onStatus) onStatus('Loading quantized multilingual Whisper speech model (one-time browser cache)...');
+      const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js');
+      env.allowLocalModels = false;
+      return pipeline('automatic-speech-recognition', 'Xenova/whisper-base', {
+        quantized: true,
+        progress_callback: (info) => {
+          if (onStatus && info && info.status === 'progress' && typeof info.progress === 'number') {
+            const pct = Math.round(info.progress);
+            const fname = info.file ? info.file.split('/').pop() : 'model';
+            onStatus(`Downloading speech model (${fname}): ${pct}%`);
+          }
+        },
+      });
+    })().catch(err => {
+      __echoShieldAsrPromise = null;
+      throw err;
+    });
+  }
+  const transcriber = await __echoShieldAsrPromise;
+  if (onStatus) onStatus('Transcribing uploaded Hindi / English audio in browser...');
+  let result = await transcriber(samples16k, {
+    chunk_length_s: 30,
+    stride_length_s: 5,
+    task: 'transcribe',
+  });
+  let text = (result && result.text ? result.text : '').trim();
+  // Whisper-base occasionally renders spoken Hindi phonetically in Arabic/Urdu script on auto-detect;
+  // re-run explicitly in Hindi Devanagari when Arabic-block script is emitted.
+  if (text && /[\u0600-\u06FF]/.test(text)) {
+    if (onStatus) onStatus('Refining Devanagari Hindi transcript in browser...');
+    result = await transcriber(samples16k, {
+      chunk_length_s: 30,
+      stride_length_s: 5,
+      language: 'hindi',
+      task: 'transcribe',
+    });
+    const hiText = (result && result.text ? result.text : '').trim();
+    if (hiText) text = hiText;
+  }
+  return text;
+}
+
+async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumber, transcriptText = '') {
+  const buildBody = () => {
+    const fd = new FormData();
+    fd.append('audio', uploadBlob, uploadFilename);
+    fd.append('caller_number', callerNumber);
+    if (transcriptText && transcriptText.trim()) {
+      fd.append('transcript', transcriptText.trim());
+    }
+    return fd;
+  };
+
+  const tryEndpoints = async (tok) => {
+    for (const path of ['/analyze-audio', '/api/analyze-audio']) {
+      try {
+        const res = await fetch(`${API_BASE}${path}`, {
+          method: 'POST',
+          headers: tok ? { 'Authorization': `Bearer ${tok}` } : {},
+          body: buildBody()
+        });
+        if (res.ok) return { status: res.status, data: await res.json() };
+        if (res.status === 401) return { status: 401, data: null };
+      } catch (err) {
+        console.warn(`Upload attempt ${path} failed:`, err);
+      }
+    }
+    return { status: 0, data: null };
+  };
+
+  let currentToken = token || localStorage.getItem('echoshield_token');
+  let outcome = await tryEndpoints(currentToken);
+  if (outcome.status === 401) {
+    await loginAsDemo();
+    currentToken = token || localStorage.getItem('echoshield_token');
+    outcome = await tryEndpoints(currentToken);
+  }
+  return outcome.data;
+}
+
 async function handleAudioFileUpload(files, source = 'dashboard') {
   if (!files || !files.length) return;
   const file = files[0];
@@ -2670,13 +2875,28 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
     await loginAsDemo();
   }
 
+  const updateUploadProgress = (headline, sub) => {
+    if (source === 'dashboard') {
+      document.getElementById('monitor-status-text').textContent = headline;
+      document.getElementById('monitor-sub').textContent = sub;
+    } else {
+      const target = document.getElementById('analyze-result');
+      if (target) {
+        target.innerHTML = `
+          <div style="text-align:center;padding:24px">
+            <span class="spinner"></span><br><br>
+            <div style="color:#fff;font-weight:600;margin-bottom:4px">${escapeHtml(headline)}</div>
+            <div style="color:var(--text-dim);font-size:12px">${escapeHtml(sub)}</div>
+          </div>
+        `;
+      }
+    }
+  };
+
   // Visual status indicators
   if (source === 'dashboard') {
     document.getElementById('monitor-dot').classList.remove('inactive');
     document.getElementById('monitor-dot').style.background = 'var(--cyan)';
-    document.getElementById('monitor-status-text').textContent = '📡 UPLOADING & ANALYZING AUDIO...';
-    document.getElementById('monitor-sub').textContent = `Processing "${file.name}" (${(file.size / 1024).toFixed(1)} KB) — evaluating AI voice %, deepfake confidence & threat signals...`;
-    
     const uploadBtn = document.getElementById('btn-upload-audio');
     if (uploadBtn) {
       uploadBtn.disabled = true;
@@ -2685,59 +2905,72 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
   } else {
     document.getElementById('analyze-result-card').style.display = 'block';
     document.getElementById('analyze-placeholder-card').style.display = 'none';
-    document.getElementById('analyze-result').innerHTML = `
-      <div style="text-align:center;padding:24px">
-        <span class="spinner"></span><br><br>
-        <div style="color:#fff;font-weight:600;margin-bottom:4px">Analyzing audio recording "${file.name}"</div>
-        <div style="color:var(--text-dim);font-size:12px">Extracting speech, calculating AI voice % and evaluating scam indicators...</div>
-      </div>
-    `;
   }
+  updateUploadProgress(
+    '📡 UPLOADING & ANALYZING AUDIO...',
+    `Processing "${file.name}" (${(file.size / 1024).toFixed(1)} KB) — evaluating speech, AI voice % & scam urgency...`
+  );
 
-  const formData = new FormData();
-  formData.append('audio', file, file.name);
-  formData.append('caller_number', file.name.replace(/\.[^/.]+$/, '').slice(0, 24));
-
-  let finalData = null;
+  const callerNum = file.name.replace(/\.[^/.]+$/, '').slice(0, 24);
   const currentToken = token || localStorage.getItem('echoshield_token');
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
 
-  // Attempt 1: POST /analyze-audio
+  // Decode in browser so compressed phone recordings (.m4a/.mp3/.aac/.ogg) also work cleanly on serverless
+  let decoded16k = null;
+  let uploadBlob = file;
+  let uploadName = file.name;
   try {
-    const res = await fetch(`${API_BASE}/analyze-audio`, {
-      method: 'POST',
-      headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
-      body: formData
-    });
-    if (res.ok) {
-      finalData = await res.json();
+    decoded16k = await decodeAudioToMono16k(file);
+    if (decoded16k && (ext !== 'wav' || file.size > 4000000)) {
+      uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 110);
+      uploadName = `${callerNum || 'recording'}.wav`;
     }
-  } catch (err) {
-    console.warn("Primary /analyze-audio upload failed:", err);
+  } catch (decodeErr) {
+    console.warn('Browser audio decode skipped, uploading original file:', decodeErr);
   }
 
-  // Attempt 2: POST /api/analyze-audio
-  if (!finalData) {
+  let finalData = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum);
+
+  // If backend lacked local/cloud Whisper (e.g., Vercel serverless), run browser multilingual Whisper
+  // and re-score the extracted transcript through FastAPI's Hindi/Hinglish/English scam engine.
+  if (finalData && isTranscriptMissingOrPlaceholder(finalData.transcript)) {
     try {
-      const altRes = await fetch(`${API_BASE}/api/analyze-audio`, {
-        method: 'POST',
-        headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
-        body: formData
-      });
-      if (altRes.ok) {
-        finalData = await altRes.json();
+      if (!decoded16k) {
+        decoded16k = await decodeAudioToMono16k(file);
       }
-    } catch (err) {
-      console.warn("Alternate /api/analyze-audio upload failed:", err);
+      if (decoded16k && decoded16k.length >= 1600) {
+        const browserTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
+          updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg);
+        });
+        if (browserTranscript && !isTranscriptMissingOrPlaceholder(browserTranscript)) {
+          const analyzeBox = document.getElementById('analyze-input');
+          if (source === 'analyzer' && analyzeBox) {
+            analyzeBox.value = browserTranscript;
+          }
+          updateUploadProgress(
+            '🧠 ANALYZING TRANSCRIPT & THREAT SIGNALS...',
+            'Running multilingual Hindi/Hinglish/English scam and urgency evaluation...'
+          );
+          const rescored = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, browserTranscript);
+          if (rescored) {
+            finalData = rescored;
+          }
+        }
+      }
+    } catch (sttErr) {
+      console.warn('In-browser Whisper fallback failed:', sttErr);
     }
   }
 
   // Attempt 3: POST /detect-voice for voice heuristics
   if (!finalData) {
     try {
+      const fdVoice = new FormData();
+      fdVoice.append('audio', uploadBlob, uploadName);
       const voiceRes = await fetch(`${API_BASE}/detect-voice`, {
         method: 'POST',
         headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
-        body: formData
+        body: fdVoice
       });
       if (voiceRes.ok) {
         const voiceData = await voiceRes.json();
