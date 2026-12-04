@@ -435,7 +435,8 @@ def _deepfake_detection_sync(audio_path: str, audio_bytes: bytes) -> Dict[str, A
             voice_verdict="Voice authenticity unverified (no trained checkpoint loaded)",
         )
 
-    # 3. Overlapping-window inference across the full recording
+    # 3. Overlapping-window inference across the recording (uniformly cap very long
+    # recordings at 32 representative windows so 10+ MB / multi-minute WAVs finish in seconds)
     try:
         segments = segment_audio(
             y,
@@ -444,6 +445,10 @@ def _deepfake_detection_sync(audio_path: str, audio_bytes: bytes) -> Dict[str, A
             hop_duration=HOP_SECONDS,
             pad_short=(_MODEL_BACKEND != "ml_pkl"),
         )
+        max_windows = int(os.getenv("DEEPFAKE_MAX_WINDOWS", "32"))
+        if len(segments) > max_windows > 0:
+            step_indices = np.linspace(0, len(segments) - 1, max_windows, dtype=int)
+            segments = [segments[int(i)] for i in step_indices]
 
         window_predictions: List[Dict[str, Any]] = []
         window_probs: List[float] = []

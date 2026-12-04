@@ -1,4 +1,5 @@
 import os
+import asyncio
 import tempfile
 import logging
 from typing import Optional
@@ -95,12 +96,18 @@ async def stream_audio_chunk(
 
     try:
         if not transcript or not transcript.strip():
-            transcript = await transcribe_audio(tmp_path)
+            transcript, deepfake_result = await asyncio.gather(
+                transcribe_audio(tmp_path),
+                detect_deepfake(tmp_path, audio_bytes),
+            )
+        else:
+            deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
+
         if not transcript:
             transcript = "[Audio chunk received]"
 
-        deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
-        audio_features = extract_audio_features(tmp_path, audio_bytes) if deepfake_result.get("model_verified") else {}
+        # Avoid duplicating heavy full-file acoustic extraction when deepfake_detector already scored it
+        audio_features = {}
         voice_fields = _merge_voice_fields(deepfake_result, audio_features)
 
         scam_result = await detect_scam_tactics(transcript)
@@ -202,12 +209,18 @@ async def analyze_uploaded_audio(
 
     try:
         if not transcript or not transcript.strip():
-            transcript = await transcribe_audio(tmp_path)
+            transcript, deepfake_result = await asyncio.gather(
+                transcribe_audio(tmp_path),
+                detect_deepfake(tmp_path, audio_bytes),
+            )
+        else:
+            deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
+
         if not transcript:
             transcript = "[Audio recording received - acoustic analysis processed]"
 
-        deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
-        audio_features = extract_audio_features(tmp_path, audio_bytes) if deepfake_result.get("model_verified") else {}
+        # deepfake_detector already computed verified acoustic probabilities, markers, and verdict
+        audio_features = {}
         voice_fields = _merge_voice_fields(deepfake_result, audio_features)
 
         scam_result = await detect_scam_tactics(transcript)
@@ -306,12 +319,10 @@ async def detect_voice_authenticity_endpoint(
     tmp_path = _save_temp_audio(audio_bytes, audio.filename)
 
     try:
-        samples, sr = load_audio_data(audio_path=tmp_path, audio_bytes=audio_bytes)
-        duration = (len(samples) / float(sr)) if (samples is not None and sr > 0) else 0.0
-
         deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
-        audio_features = extract_audio_features(tmp_path, audio_bytes) if deepfake_result.get("model_verified") else {}
-        voice_fields = _merge_voice_fields(deepfake_result, audio_features)
+        voice_fields = _merge_voice_fields(deepfake_result, {})
+        duration = float(deepfake_result.get("duration_seconds", 0.0) or 0.0)
+        sr = int(deepfake_result.get("sample_rate", 16000) or 16000)
 
         is_ai = bool(deepfake_result.get("is_deepfake", False))
         is_pr = bool(voice_fields["voice_type"] == "PRE_RECORDED" or voice_fields["pre_recorded_percentage"] >= 50.0)
@@ -335,7 +346,7 @@ async def detect_voice_authenticity_endpoint(
             suspicious_windows=deepfake_result.get("suspicious_windows", []),
             duration_seconds=round(duration, 2),
             sample_rate=sr if sr > 0 else 16000,
-            details=deepfake_result.get("metrics") or audio_features.get("metrics", {}),
+            details=deepfake_result.get("metrics", {}),
         )
     finally:
         if os.path.exists(tmp_path):

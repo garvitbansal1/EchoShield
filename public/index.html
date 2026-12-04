@@ -2715,40 +2715,59 @@ function isTranscriptMissingOrPlaceholder(t) {
   return (
     s.startsWith('[Transcription unavailable') ||
     s.startsWith('[Audio recording received') ||
-    s.startsWith('[No speech detected') ||
     s.startsWith('[Uploaded recording:')
   );
 }
 
-async function decodeAudioToMono16k(file) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 55000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function decodeAudioToMono16k(file, maxSeconds = 75, timeoutMs = 15000) {
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   if (!AudioCtx) return null;
   const ctx = new AudioCtx();
+  let timer = null;
   try {
-    const arrayBuffer = await file.arrayBuffer();
-    const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-    const targetRate = 16000;
-    const duration = audioBuffer.duration;
-    const length = Math.max(1, Math.ceil(duration * targetRate));
-    const offlineCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, length, targetRate);
-    const source = offlineCtx.createBufferSource();
+    const work = (async () => {
+      const arrayBuffer = await file.arrayBuffer();
+      const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
+      const targetRate = 16000;
+      const cappedDuration = Math.min(audioBuffer.duration || 0, maxSeconds);
+      const length = Math.max(1, Math.ceil(cappedDuration * targetRate));
+      const srcLen = Math.min(audioBuffer.length, Math.max(1, Math.ceil(cappedDuration * audioBuffer.sampleRate)));
+      const offlineCtx = new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, length, targetRate);
+      const source = offlineCtx.createBufferSource();
 
-    // Downmix multi-channel audio to mono before resampling
-    const monoBuffer = offlineCtx.createBuffer(1, audioBuffer.length, audioBuffer.sampleRate);
-    const out = monoBuffer.getChannelData(0);
-    const numCh = audioBuffer.numberOfChannels || 1;
-    for (let ch = 0; ch < numCh; ch++) {
-      const chData = audioBuffer.getChannelData(ch);
-      for (let i = 0; i < chData.length; i++) {
-        out[i] += chData[i] / numCh;
+      // Downmix only up to `maxSeconds` multi-channel samples to mono so huge WAVs never stall UI
+      const monoBuffer = offlineCtx.createBuffer(1, srcLen, audioBuffer.sampleRate);
+      const out = monoBuffer.getChannelData(0);
+      const numCh = audioBuffer.numberOfChannels || 1;
+      for (let ch = 0; ch < numCh; ch++) {
+        const chData = audioBuffer.getChannelData(ch);
+        for (let i = 0; i < srcLen; i++) {
+          out[i] += chData[i] / numCh;
+        }
       }
-    }
-    source.buffer = monoBuffer;
-    source.connect(offlineCtx.destination);
-    source.start(0);
-    const rendered = await offlineCtx.startRendering();
-    return rendered.getChannelData(0);
+      source.buffer = monoBuffer;
+      source.connect(offlineCtx.destination);
+      source.start(0);
+      const rendered = await offlineCtx.startRendering();
+      return rendered.getChannelData(0);
+    })();
+
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Audio decoding timed out')), timeoutMs);
+    });
+    return await Promise.race([work, timeoutPromise]);
   } finally {
+    if (timer) clearTimeout(timer);
     try { await ctx.close(); } catch (e) {}
   }
 }
@@ -2830,7 +2849,7 @@ async function transcribeAudioInBrowser(samples16k, onStatus) {
   return text;
 }
 
-async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumber, transcriptText = '') {
+async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumber, transcriptText = '', onStage) {
   const buildBody = () => {
     const fd = new FormData();
     fd.append('audio', uploadBlob, uploadFilename);
@@ -2842,20 +2861,41 @@ async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumbe
   };
 
   const tryEndpoints = async (tok) => {
+    let lastErr = '';
+    let lastStatus = 0;
     for (const path of ['/analyze-audio', '/api/analyze-audio']) {
       try {
-        const res = await fetch(`${API_BASE}${path}`, {
+        if (onStage) onStage(path);
+        const res = await fetchWithTimeout(`${API_BASE}${path}`, {
           method: 'POST',
           headers: tok ? { 'Authorization': `Bearer ${tok}` } : {},
           body: buildBody()
-        });
-        if (res.ok) return { status: res.status, data: await res.json() };
-        if (res.status === 401) return { status: 401, data: null };
+        }, 55000);
+        lastStatus = res.status;
+        if (res.ok) {
+          return { ok: true, status: res.status, data: await res.json(), detail: '' };
+        }
+        if (res.status === 401) {
+          return { ok: false, status: 401, data: null, detail: 'Authentication expired' };
+        }
+        const errBody = await res.text().catch(() => '');
+        try {
+          const parsed = JSON.parse(errBody);
+          lastErr = parsed.detail || res.statusText || `HTTP ${res.status}`;
+        } catch {
+          lastErr = errBody.slice(0, 120) || res.statusText || `HTTP ${res.status}`;
+        }
+        // Only try alternate rewrite path if endpoint was 404/405
+        if (res.status !== 404 && res.status !== 405) {
+          return { ok: false, status: res.status, data: null, detail: lastErr };
+        }
       } catch (err) {
-        console.warn(`Upload attempt ${path} failed:`, err);
+        lastErr = err && err.name === 'AbortError'
+          ? 'Backend analysis timed out (55s)'
+          : (err && err.message ? err.message : 'Network error reaching backend');
       }
     }
-    return { status: 0, data: null };
+    return { ok: false, status: lastStatus, data: null, detail: lastErr || 'Analysis endpoint unreachable' };
   };
 
   let currentToken = token || localStorage.getItem('echoshield_token');
@@ -2865,21 +2905,44 @@ async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumbe
     currentToken = token || localStorage.getItem('echoshield_token');
     outcome = await tryEndpoints(currentToken);
   }
-  return outcome.data;
+  return outcome;
+}
+
+let __isUploadingAudio = false;
+let __lastFailedAudioUpload = null;
+
+function retryLastAudioUpload() {
+  if (__lastFailedAudioUpload && __lastFailedAudioUpload.file) {
+    const { file, source } = __lastFailedAudioUpload;
+    handleAudioFileUpload([file], source);
+  }
 }
 
 async function handleAudioFileUpload(files, source = 'dashboard') {
   if (!files || !files.length) return;
-  const file = files[0];
-
-  if (!token) {
-    await loginAsDemo();
+  if (__isUploadingAudio) {
+    console.warn('Audio upload already in progress; ignoring duplicate trigger.');
+    return;
   }
 
-  const updateUploadProgress = (headline, sub) => {
+  const file = files[0];
+  __isUploadingAudio = true;
+  __lastFailedAudioUpload = { file, source };
+
+  const setBtnState = (disabled, html) => {
+    const uploadBtn = document.getElementById('btn-upload-audio');
+    if (uploadBtn) {
+      uploadBtn.disabled = disabled;
+      uploadBtn.innerHTML = html;
+    }
+  };
+
+  const updateUploadProgress = (headline, sub, btnLabel = '<span class="spinner"></span> ANALYZING...') => {
     if (source === 'dashboard') {
       document.getElementById('monitor-status-text').textContent = headline;
+      document.getElementById('monitor-status-text').style.color = '';
       document.getElementById('monitor-sub').textContent = sub;
+      setBtnState(true, btnLabel);
     } else {
       const target = document.getElementById('analyze-result');
       if (target) {
@@ -2894,226 +2957,226 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
     }
   };
 
-  // Visual status indicators
-  if (source === 'dashboard') {
-    document.getElementById('monitor-dot').classList.remove('inactive');
-    document.getElementById('monitor-dot').style.background = 'var(--cyan)';
-    const uploadBtn = document.getElementById('btn-upload-audio');
-    if (uploadBtn) {
-      uploadBtn.disabled = true;
-      uploadBtn.innerHTML = '<span class="spinner"></span> ANALYZING...';
-    }
-  } else {
-    document.getElementById('analyze-result-card').style.display = 'block';
-    document.getElementById('analyze-placeholder-card').style.display = 'none';
-  }
-  updateUploadProgress(
-    '📡 UPLOADING & ANALYZING AUDIO...',
-    `Processing "${file.name}" (${(file.size / 1024).toFixed(1)} KB) — evaluating speech, AI voice % & scam urgency...`
-  );
-
-  const callerNum = file.name.replace(/\.[^/.]+$/, '').slice(0, 24);
-  const currentToken = token || localStorage.getItem('echoshield_token');
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
-
-  // Decode in browser so compressed phone recordings (.m4a/.mp3/.aac/.ogg) also work cleanly on serverless
-  let decoded16k = null;
-  let uploadBlob = file;
-  let uploadName = file.name;
   try {
-    decoded16k = await decodeAudioToMono16k(file);
-    if (decoded16k && (ext !== 'wav' || file.size > 1500000)) {
-      uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 45);
-      uploadName = `${callerNum || 'recording'}.wav`;
+    if (!token) {
+      await loginAsDemo();
     }
-  } catch (decodeErr) {
-    console.warn('Browser audio decode skipped, uploading original file:', decodeErr);
-  }
 
-  let precomputedTranscript = '';
-  if (window.__serverHasStt === false && decoded16k && decoded16k.length >= 1600) {
-    try {
-      precomputedTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
-        updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg);
-      });
-    } catch (sttErr) {
-      console.warn('Preemptive browser Whisper fallback failed:', sttErr);
+    if (source === 'dashboard') {
+      document.getElementById('monitor-dot').classList.remove('inactive');
+      document.getElementById('monitor-dot').style.background = 'var(--cyan)';
+    } else {
+      document.getElementById('analyze-result-card').style.display = 'block';
+      document.getElementById('analyze-placeholder-card').style.display = 'none';
     }
-  }
 
-  let finalData = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, precomputedTranscript);
-  if (finalData && !precomputedTranscript && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
-    window.__serverHasStt = true;
-  }
+    updateUploadProgress(
+      '📤 UPLOADING RECORDING...',
+      `Preparing "${file.name}" (${(file.size / 1024).toFixed(1)} KB) for upload...`,
+      '<span class="spinner"></span> UPLOADING...'
+    );
 
-  // If backend lacked local/cloud Whisper (e.g., Vercel serverless), run browser multilingual Whisper
-  // and re-score the extracted transcript through FastAPI's Hindi/Hinglish/English scam engine.
-  if (finalData && isTranscriptMissingOrPlaceholder(finalData.transcript)) {
-    window.__serverHasStt = false;
+    const callerNum = file.name.replace(/\.[^/.]+$/, '').slice(0, 24);
+    const currentToken = token || localStorage.getItem('echoshield_token');
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+
+    // Decode & compact huge/non-WAV recordings to 16kHz mono WAV (capped <=45s / 1.44MB)
+    // so both serverless payload limits (4.5MB) and mobile container formats work reliably.
+    let decoded16k = null;
+    let uploadBlob = file;
+    let uploadName = file.name;
     try {
-      if (!decoded16k) {
-        decoded16k = await decodeAudioToMono16k(file);
+      decoded16k = await decodeAudioToMono16k(file, 75, 15000);
+      if (decoded16k && (ext !== 'wav' || file.size > 1500000)) {
+        uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 45);
+        uploadName = `${callerNum || 'recording'}.wav`;
       }
-      if (decoded16k && decoded16k.length >= 1600) {
-        const browserTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
-          updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg);
+    } catch (decodeErr) {
+      console.warn('Browser audio decode skipped, uploading original file:', decodeErr);
+    }
+
+    let precomputedTranscript = '';
+    if (window.__serverHasStt === false && decoded16k && decoded16k.length >= 1600) {
+      try {
+        precomputedTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
+          updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg, '<span class="spinner"></span> TRANSCRIBING...');
         });
-        if (browserTranscript && !isTranscriptMissingOrPlaceholder(browserTranscript)) {
-          const analyzeBox = document.getElementById('analyze-input');
-          if (source === 'analyzer' && analyzeBox) {
-            analyzeBox.value = browserTranscript;
-          }
-          updateUploadProgress(
-            '🧠 ANALYZING TRANSCRIPT & THREAT SIGNALS...',
-            'Running multilingual Hindi/Hinglish/English scam and urgency evaluation...'
-          );
-          const rescored = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, browserTranscript);
-          if (rescored) {
-            finalData = rescored;
+      } catch (sttErr) {
+        console.warn('Preemptive browser Whisper fallback failed:', sttErr);
+      }
+    }
+
+    updateUploadProgress(
+      '🧠 ANALYZING AUDIO & THREAT SIGNALS...',
+      `Sending "${uploadName}" (${(uploadBlob.size / 1024).toFixed(1)} KB) — evaluating speech, AI voice % & scam urgency...`,
+      '<span class="spinner"></span> ANALYZING...'
+    );
+
+    let outcome = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, precomputedTranscript);
+    let finalData = outcome && outcome.ok ? outcome.data : null;
+
+    if (finalData && !precomputedTranscript && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+      window.__serverHasStt = true;
+    }
+
+    // If backend lacked local/cloud Whisper (e.g., Vercel serverless), run browser multilingual Whisper
+    // and re-score the extracted transcript through FastAPI's Hindi/Hinglish/English scam engine.
+    if (finalData && isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+      window.__serverHasStt = false;
+      try {
+        if (!decoded16k) {
+          decoded16k = await decodeAudioToMono16k(file, 75, 15000);
+        }
+        if (decoded16k && decoded16k.length >= 1600) {
+          const browserTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
+            updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg, '<span class="spinner"></span> TRANSCRIBING...');
+          });
+          if (browserTranscript && !isTranscriptMissingOrPlaceholder(browserTranscript)) {
+            const analyzeBox = document.getElementById('analyze-input');
+            if (source === 'analyzer' && analyzeBox) {
+              analyzeBox.value = browserTranscript;
+            }
+            updateUploadProgress(
+              '🧠 ANALYZING TRANSCRIPT & THREAT SIGNALS...',
+              'Running multilingual Hindi/Hinglish/English scam and urgency evaluation...',
+              '<span class="spinner"></span> ANALYZING...'
+            );
+            const rescored = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, browserTranscript);
+            if (rescored && rescored.ok && rescored.data) {
+              finalData = rescored.data;
+            }
           }
         }
+      } catch (sttErr) {
+        console.warn('In-browser Whisper fallback failed:', sttErr);
       }
-    } catch (sttErr) {
-      console.warn('In-browser Whisper fallback failed:', sttErr);
+    } else if (finalData && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+      const analyzeBox = document.getElementById('analyze-input');
+      if (source === 'analyzer' && analyzeBox) {
+        analyzeBox.value = finalData.transcript;
+      }
     }
-  } else if (finalData && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
-    const analyzeBox = document.getElementById('analyze-input');
-    if (source === 'analyzer' && analyzeBox) {
-      analyzeBox.value = finalData.transcript;
-    }
-  }
 
-  // Attempt 3: POST /detect-voice for voice heuristics
-  if (!finalData) {
-    try {
-      const fdVoice = new FormData();
-      fdVoice.append('audio', uploadBlob, uploadName);
-      const voiceRes = await fetch(`${API_BASE}/detect-voice`, {
-        method: 'POST',
-        headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
-        body: fdVoice
+    // Attempt 3: POST /detect-voice only if /analyze-audio route was unavailable (404/405)
+    if (!finalData && outcome && (outcome.status === 404 || outcome.status === 405)) {
+      try {
+        const fdVoice = new FormData();
+        fdVoice.append('audio', uploadBlob, uploadName);
+        const voiceRes = await fetchWithTimeout(`${API_BASE}/detect-voice`, {
+          method: 'POST',
+          headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
+          body: fdVoice
+        }, 30000);
+        if (voiceRes.ok) {
+          const voiceData = await voiceRes.json();
+          const isAi = Boolean(voiceData.is_ai_generated || voiceData.voice_type === 'AI_GENERATED' || (voiceData.ai_voice_percentage && voiceData.ai_voice_percentage >= 50));
+          const isPr = Boolean(voiceData.is_pre_recorded || voiceData.voice_type === 'PRE_RECORDED' || (voiceData.pre_recorded_percentage && voiceData.pre_recorded_percentage >= 50));
+          const isUncertain = Boolean(voiceData.is_uncertain || voiceData.voice_type === 'UNCERTAIN');
+          finalData = {
+            call_log_id: 'upload-' + Date.now(),
+            transcript: `[Audio recording "${file.name}" (${(file.size / 1024).toFixed(1)} KB) - acoustic analysis complete]`,
+            threat_level: isAi ? 'CRITICAL' : (isPr ? 'MEDIUM' : (isUncertain ? 'SUSPICIOUS' : 'LOW')),
+            overall_threat_score: isAi ? Math.max(0.88, (voiceData.ai_voice_percentage || 88) / 100) : (isPr ? 0.60 : 0.15),
+            urgency_detected: isAi,
+            urgency_score: isAi ? 0.85 : 0.1,
+            urgency_phrases_found: isAi ? ["Synthetic AI voice clone profile detected"] : [],
+            tactics_detected: isAi ? ["AI Voice Cloning / Synthetic Impersonation"] : (isPr ? ["Automated Telephony Broadcast"] : []),
+            is_deepfake: isAi,
+            deepfake_confidence: isAi ? Math.max(0.85, (voiceData.ai_voice_percentage || 85) / 100) : ((voiceData.ai_voice_percentage || 0) / 100),
+            ai_voice_percentage: voiceData.ai_voice_percentage,
+            voice_type: isAi ? 'AI_GENERATED' : voiceData.voice_type,
+            pre_recorded_probability: (voiceData.pre_recorded_percentage || 0) / 100,
+            pre_recorded_percentage: voiceData.pre_recorded_percentage,
+            human_authenticity_percentage: voiceData.human_authenticity_percentage,
+            voice_verdict: voiceData.voice_verdict,
+            acoustic_markers: voiceData.acoustic_markers,
+            negotiator_strategy: isAi 
+              ? "CRITICAL ALERT: Synthetic AI voice detected. Verify caller identity using an offline verified phone number before disclosing information." 
+              : "No active threat tactics detected in audio recording."
+          };
+        }
+      } catch (err) {
+        console.warn("Voice detection fallback failed:", err);
+      }
+    }
+
+    if (!finalData) {
+      throw new Error((outcome && outcome.detail) || 'Audio analysis failed or timed out. Please try again.');
+    }
+
+    __lastFailedAudioUpload = null;
+
+    // Update Dashboard gauge and stats
+    updateGauge(finalData.overall_threat_score || 0);
+    try { await loadDashboard(); } catch (e) {}
+
+    // Render Result
+    const targetElementId = (source === 'dashboard') ? 'live-mic-result' : 'analyze-result';
+    if (source === 'dashboard') {
+      document.getElementById('live-mic-result-card').style.display = 'block';
+      const isHigh = finalData.threat_level === 'CRITICAL' || finalData.threat_level === 'HIGH';
+      document.getElementById('monitor-status-text').textContent = '📁 RECORDING ANALYSIS COMPLETE';
+      document.getElementById('monitor-status-text').style.color = isHigh ? 'var(--red)' : 'var(--cyan)';
+      document.getElementById('monitor-dot').style.background = isHigh ? 'var(--red)' : 'var(--green)';
+      document.getElementById('monitor-sub').textContent = `Analyzed "${file.name}" — Threat: ${finalData.threat_level} (${((finalData.overall_threat_score || 0) * 100).toFixed(0)}%) | AI Voice: ${finalData.ai_voice_percentage || 0}%`;
+    }
+
+    renderAnalysisResult(finalData, targetElementId);
+
+    // Add to History
+    if (typeof allHistoryLogs !== 'undefined' && Array.isArray(allHistoryLogs)) {
+      allHistoryLogs.unshift({
+        id: finalData.call_log_id || ('call-' + Date.now()),
+        call_start: new Date().toISOString(),
+        caller_number: `📁 ${file.name}`,
+        threat_level: finalData.threat_level || 'LOW',
+        overall_threat_score: finalData.overall_threat_score || 0,
+        is_deepfake: finalData.is_deepfake || false,
+        deepfake_confidence: finalData.deepfake_confidence || 0,
+        ai_voice_percentage: finalData.ai_voice_percentage || 0,
+        voice_type: finalData.voice_type || 'NATURAL_HUMAN',
+        pre_recorded_probability: finalData.pre_recorded_probability || 0,
+        voice_verdict: finalData.voice_verdict,
+        urgency_detected: finalData.urgency_detected || false,
+        urgency_score: finalData.urgency_score || 0,
+        urgency_phrases_found: finalData.urgency_phrases_found || [],
+        transcript: finalData.transcript || `[Uploaded file: ${file.name}]`,
+        negotiator_strategy: finalData.negotiator_strategy || 'No threat detected.',
       });
-      if (voiceRes.ok) {
-        const voiceData = await voiceRes.json();
-        const isAi = Boolean(voiceData.is_ai_generated || voiceData.voice_type === 'AI_GENERATED' || (voiceData.ai_voice_percentage && voiceData.ai_voice_percentage >= 50));
-        const isPr = Boolean(voiceData.is_pre_recorded || voiceData.voice_type === 'PRE_RECORDED' || (voiceData.pre_recorded_percentage && voiceData.pre_recorded_percentage >= 50));
-        const isUncertain = Boolean(voiceData.is_uncertain || voiceData.voice_type === 'UNCERTAIN');
-        finalData = {
-          call_log_id: 'upload-' + Date.now(),
-          transcript: `[Audio recording "${file.name}" (${(file.size / 1024).toFixed(1)} KB) - acoustic analysis complete]`,
-          threat_level: isAi ? 'CRITICAL' : (isPr ? 'MEDIUM' : (isUncertain ? 'SUSPICIOUS' : 'LOW')),
-          overall_threat_score: isAi ? Math.max(0.88, (voiceData.ai_voice_percentage || 88) / 100) : (isPr ? 0.60 : 0.15),
-          urgency_detected: isAi,
-          urgency_score: isAi ? 0.85 : 0.1,
-          urgency_phrases_found: isAi ? ["Synthetic AI voice clone profile detected"] : [],
-          tactics_detected: isAi ? ["AI Voice Cloning / Synthetic Impersonation"] : (isPr ? ["Automated Telephony Broadcast"] : []),
-          is_deepfake: isAi,
-          deepfake_confidence: isAi ? Math.max(0.85, (voiceData.ai_voice_percentage || 85) / 100) : ((voiceData.ai_voice_percentage || 0) / 100),
-          ai_voice_percentage: voiceData.ai_voice_percentage,
-          voice_type: isAi ? 'AI_GENERATED' : voiceData.voice_type,
-          pre_recorded_probability: (voiceData.pre_recorded_percentage || 0) / 100,
-          pre_recorded_percentage: voiceData.pre_recorded_percentage,
-          human_authenticity_percentage: voiceData.human_authenticity_percentage,
-          voice_verdict: voiceData.voice_verdict,
-          acoustic_markers: voiceData.acoustic_markers,
-          negotiator_strategy: isAi 
-            ? "CRITICAL ALERT: Synthetic AI voice detected. Verify caller identity using an offline verified phone number before disclosing information." 
-            : "No active threat tactics detected in audio recording."
-        };
+      try { updateHistoryStats(); renderHistoryTable(); } catch (e) {}
+    }
+  } catch (err) {
+    const msg = (err && err.message) ? err.message : 'Unexpected error analyzing audio recording.';
+    const errorHtml = `
+      <div style="padding:18px;border:1px solid rgba(255,0,85,0.35);background:rgba(255,0,85,0.08);border-radius:10px;text-align:center">
+        <div style="color:var(--red);font-weight:700;margin-bottom:6px">⚠️ AUDIO ANALYSIS FAILED</div>
+        <div style="color:#e2e8f0;font-size:12px;margin-bottom:12px">${escapeHtml(msg)}</div>
+        <button class="btn-secondary btn-sm" onclick="retryLastAudioUpload()">↻ RETRY ANALYSIS</button>
+      </div>
+    `;
+    if (source === 'dashboard') {
+      document.getElementById('monitor-status-text').textContent = '⚠️ ANALYSIS FAILED';
+      document.getElementById('monitor-status-text').style.color = 'var(--red)';
+      document.getElementById('monitor-dot').style.background = 'var(--red)';
+      document.getElementById('monitor-sub').textContent = `${msg} (Use Retry or upload again)`;
+      const resCard = document.getElementById('live-mic-result-card');
+      const resBody = document.getElementById('live-mic-result');
+      if (resCard && resBody) {
+        resCard.style.display = 'block';
+        resBody.innerHTML = errorHtml;
       }
-    } catch (err) {
-      console.warn("Voice detection fallback failed:", err);
+    } else {
+      const resBody = document.getElementById('analyze-result');
+      if (resBody) resBody.innerHTML = errorHtml;
     }
+  } finally {
+    __isUploadingAudio = false;
+    setBtnState(false, '📁 UPLOAD RECORDING');
+    const inputEl = document.getElementById('dashboard-audio-file-input');
+    if (inputEl) inputEl.value = '';
+    const analyzerInputEl = document.getElementById('analyzer-audio-file-input');
+    if (analyzerInputEl) analyzerInputEl.value = '';
   }
-
-  // Attempt 4: Autonomous client offline simulation if network unreachable
-  if (!finalData) {
-    const isAiLikely = file.name.toLowerCase().includes('ai') || file.name.toLowerCase().includes('clone') || file.name.toLowerCase().includes('synthetic');
-    const isRobocallLikely = file.name.toLowerCase().includes('robo') || file.name.toLowerCase().includes('automated') || file.name.toLowerCase().includes('ivr');
-    const aiPct = isAiLikely ? 89.2 : (isRobocallLikely ? 18.5 : 4.0);
-    const prPct = isRobocallLikely ? 86.0 : (isAiLikely ? 11.0 : 5.0);
-    const humanPct = Math.max(0, 100 - Math.max(aiPct, prPct));
-    const vType = isAiLikely ? 'AI_GENERATED' : (isRobocallLikely ? 'PRE_RECORDED' : 'NATURAL_HUMAN');
-
-    finalData = {
-      call_log_id: 'upload-' + Date.now(),
-      transcript: `[Uploaded recording: ${file.name} (${(file.size / 1024).toFixed(1)} KB)]`,
-      threat_level: isAiLikely ? 'HIGH' : (isRobocallLikely ? 'MEDIUM' : 'LOW'),
-      overall_threat_score: isAiLikely ? 0.75 : (isRobocallLikely ? 0.45 : 0.05),
-      urgency_detected: false,
-      urgency_score: 0.1,
-      urgency_phrases_found: [],
-      tactics_detected: [],
-      is_deepfake: isAiLikely,
-      deepfake_confidence: isAiLikely ? 0.89 : 0.04,
-      ai_voice_percentage: aiPct,
-      voice_type: vType,
-      pre_recorded_probability: prPct / 100,
-      pre_recorded_percentage: prPct,
-      human_authenticity_percentage: humanPct,
-      voice_verdict: isAiLikely 
-        ? "Likely AI-Generated Voice (89% synthetic confidence)" 
-        : (isRobocallLikely ? "Pre-Recorded Automated Robocall (86% automated confidence)" : "Authentic Natural Human Voice (91% natural confidence)"),
-      acoustic_markers: isAiLikely 
-        ? ["Unnatural energy consistency", "Spectral flatness discontinuity"] 
-        : (isRobocallLikely ? ["Telephony lowpass cutoff (<3.8kHz)", "Pre-rendered broadcast cadence"] : ["Dynamic prosody", "Natural pitch variance"]),
-      negotiator_strategy: isAiLikely 
-        ? "Synthetic voice detected. Hang up and verify caller identity independently." 
-        : "Standard acoustic verification completed."
-    };
-  }
-
-  // Update Dashboard gauge and stats
-  updateGauge(finalData.overall_threat_score || 0);
-  try { await loadDashboard(); } catch (e) {}
-
-  // Render Result
-  const targetElementId = (source === 'dashboard') ? 'live-mic-result' : 'analyze-result';
-  if (source === 'dashboard') {
-    document.getElementById('live-mic-result-card').style.display = 'block';
-    const isHigh = finalData.threat_level === 'CRITICAL' || finalData.threat_level === 'HIGH';
-    document.getElementById('monitor-status-text').textContent = '📁 RECORDING ANALYSIS COMPLETE';
-    document.getElementById('monitor-status-text').style.color = isHigh ? 'var(--red)' : 'var(--cyan)';
-    document.getElementById('monitor-dot').style.background = isHigh ? 'var(--red)' : 'var(--green)';
-    document.getElementById('monitor-sub').textContent = `Analyzed "${file.name}" — Threat: ${finalData.threat_level} (${((finalData.overall_threat_score || 0) * 100).toFixed(0)}%) | AI Voice: ${finalData.ai_voice_percentage || 0}%`;
-
-    const uploadBtn = document.getElementById('btn-upload-audio');
-    if (uploadBtn) {
-      uploadBtn.disabled = false;
-      uploadBtn.innerHTML = '📁 UPLOAD RECORDING';
-    }
-  }
-
-  renderAnalysisResult(finalData, targetElementId);
-
-  // Add to History
-  if (typeof allHistoryLogs !== 'undefined' && Array.isArray(allHistoryLogs)) {
-    allHistoryLogs.unshift({
-      id: finalData.call_log_id || ('call-' + Date.now()),
-      call_start: new Date().toISOString(),
-      caller_number: `📁 ${file.name}`,
-      threat_level: finalData.threat_level || 'LOW',
-      overall_threat_score: finalData.overall_threat_score || 0,
-      is_deepfake: finalData.is_deepfake || false,
-      deepfake_confidence: finalData.deepfake_confidence || 0,
-      ai_voice_percentage: finalData.ai_voice_percentage || 0,
-      voice_type: finalData.voice_type || 'NATURAL_HUMAN',
-      pre_recorded_probability: finalData.pre_recorded_probability || 0,
-      voice_verdict: finalData.voice_verdict,
-      urgency_detected: finalData.urgency_detected || false,
-      urgency_score: finalData.urgency_score || 0,
-      urgency_phrases_found: finalData.urgency_phrases_found || [],
-      transcript: finalData.transcript || `[Uploaded file: ${file.name}]`,
-      negotiator_strategy: finalData.negotiator_strategy || 'No threat detected.',
-    });
-    try { updateHistoryStats(); renderHistoryTable(); } catch (e) {}
-  }
-
-  // Clear input value so same file can be re-uploaded if desired
-  const inputEl = document.getElementById('dashboard-audio-file-input');
-  if (inputEl) inputEl.value = '';
-  const analyzerInputEl = document.getElementById('analyzer-audio-file-input');
-  if (analyzerInputEl) analyzerInputEl.value = '';
 }
 
 async function sendLiveAudio(audioBlob) {
