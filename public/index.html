@@ -2785,6 +2785,7 @@ function encodeFloat32WavBlob(samples, sampleRate = 16000, maxSeconds = 110) {
 let __echoShieldAsrPromise = null;
 async function transcribeAudioInBrowser(samples16k, onStatus) {
   if (!samples16k || samples16k.length < 1600) return '';
+  const sttSamples = samples16k.length > 16000 * 60 ? samples16k.subarray(0, 16000 * 60) : samples16k;
   if (!__echoShieldAsrPromise) {
     __echoShieldAsrPromise = (async () => {
       if (onStatus) onStatus('Loading quantized multilingual Whisper speech model (one-time browser cache)...');
@@ -2807,7 +2808,7 @@ async function transcribeAudioInBrowser(samples16k, onStatus) {
   }
   const transcriber = await __echoShieldAsrPromise;
   if (onStatus) onStatus('Transcribing uploaded Hindi / English audio in browser...');
-  let result = await transcriber(samples16k, {
+  let result = await transcriber(sttSamples, {
     chunk_length_s: 30,
     stride_length_s: 5,
     task: 'transcribe',
@@ -2817,7 +2818,7 @@ async function transcribeAudioInBrowser(samples16k, onStatus) {
   // re-run explicitly in Hindi Devanagari when Arabic-block script is emitted.
   if (text && /[\u0600-\u06FF]/.test(text)) {
     if (onStatus) onStatus('Refining Devanagari Hindi transcript in browser...');
-    result = await transcriber(samples16k, {
+    result = await transcriber(sttSamples, {
       chunk_length_s: 30,
       stride_length_s: 5,
       language: 'hindi',
@@ -2921,19 +2922,34 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
   let uploadName = file.name;
   try {
     decoded16k = await decodeAudioToMono16k(file);
-    if (decoded16k && (ext !== 'wav' || file.size > 4000000)) {
-      uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 110);
+    if (decoded16k && (ext !== 'wav' || file.size > 1500000)) {
+      uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 45);
       uploadName = `${callerNum || 'recording'}.wav`;
     }
   } catch (decodeErr) {
     console.warn('Browser audio decode skipped, uploading original file:', decodeErr);
   }
 
-  let finalData = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum);
+  let precomputedTranscript = '';
+  if (window.__serverHasStt === false && decoded16k && decoded16k.length >= 1600) {
+    try {
+      precomputedTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
+        updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg);
+      });
+    } catch (sttErr) {
+      console.warn('Preemptive browser Whisper fallback failed:', sttErr);
+    }
+  }
+
+  let finalData = await postAnalyzeAudioWithRetry(uploadBlob, uploadName, callerNum, precomputedTranscript);
+  if (finalData && !precomputedTranscript && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+    window.__serverHasStt = true;
+  }
 
   // If backend lacked local/cloud Whisper (e.g., Vercel serverless), run browser multilingual Whisper
   // and re-score the extracted transcript through FastAPI's Hindi/Hinglish/English scam engine.
   if (finalData && isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+    window.__serverHasStt = false;
     try {
       if (!decoded16k) {
         decoded16k = await decodeAudioToMono16k(file);
@@ -2959,6 +2975,11 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
       }
     } catch (sttErr) {
       console.warn('In-browser Whisper fallback failed:', sttErr);
+    }
+  } else if (finalData && !isTranscriptMissingOrPlaceholder(finalData.transcript)) {
+    const analyzeBox = document.getElementById('analyze-input');
+    if (source === 'analyzer' && analyzeBox) {
+      analyzeBox.value = finalData.transcript;
     }
   }
 

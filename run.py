@@ -29,6 +29,13 @@ if os.path.exists(default_model):
     os.environ.setdefault("DEEPFAKE_MODEL_PATH", default_model)
 
 if __name__ == "__main__":
+    import threading
+    try:
+        from app.services.transcription import FASTER_WHISPER_AVAILABLE, _get_faster_model
+        if FASTER_WHISPER_AVAILABLE:
+            threading.Thread(target=_get_faster_model, daemon=True).start()
+    except Exception:
+        pass
     print("=" * 65)
     print("[*] EchoShield - Real-Time AI Scammer Interceptor")
     print("[*] Dashboard running at: http://localhost:8000")

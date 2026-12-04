@@ -27,17 +27,39 @@ except ImportError:
     whisper = None  # type: ignore
     _WHISPER_MODEL = None
     WHISPER_AVAILABLE = False
-    logger.warning("openai-whisper not installed. Speech transcription will be unavailable.")
+
+try:
+    from faster_whisper import WhisperModel as _FasterWhisperModel
+    _FASTER_MODEL = None
+    FASTER_WHISPER_AVAILABLE = True
+except ImportError:
+    _FasterWhisperModel = None  # type: ignore
+    _FASTER_MODEL = None
+    FASTER_WHISPER_AVAILABLE = False
+
+if not WHISPER_AVAILABLE and not FASTER_WHISPER_AVAILABLE:
+    logger.warning("Neither faster-whisper nor openai-whisper installed. Local speech transcription will be unavailable.")
 
 
 def _get_model():
-    """Lazy load Whisper model with error handling."""
+    """Lazy load openai-whisper model with error handling."""
     global _WHISPER_MODEL
     if _WHISPER_MODEL is None and WHISPER_AVAILABLE:
         model_size = os.getenv("WHISPER_MODEL", "base")
         logger.info(f"Loading Whisper model: {model_size}")
         _WHISPER_MODEL = whisper.load_model(model_size)
     return _WHISPER_MODEL
+
+
+def _get_faster_model():
+    """Lazy load CTranslate2 INT8 faster-whisper model for low-latency CPU transcription."""
+    global _FASTER_MODEL
+    if _FASTER_MODEL is None and FASTER_WHISPER_AVAILABLE:
+        model_size = os.getenv("WHISPER_MODEL", "base")
+        compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+        logger.info(f"Loading faster-whisper model: {model_size} ({compute_type})")
+        _FASTER_MODEL = _FasterWhisperModel(model_size, device="cpu", compute_type=compute_type)
+    return _FASTER_MODEL
 
 
 def _resolve_whisper_language() -> Optional[str]:
@@ -141,6 +163,56 @@ def _transcribe_via_remote_api(
         return None
 
 
+def _transcribe_via_faster_whisper(
+    audio_path: str, target_lang: Optional[str], init_prompt: str
+) -> Optional[Dict[str, Any]]:
+    """Fast local CPU transcription using CTranslate2 INT8 faster-whisper."""
+    if not FASTER_WHISPER_AVAILABLE:
+        return None
+    try:
+        from app.ml.preprocessing import load_audio
+
+        model = _get_faster_model()
+        if model is None:
+            return None
+
+        # Decode with EchoShield's PyAV/soundfile loader (avoids PyAV>=19 metadata_errors incompatibility
+        # inside faster_whisper.audio.decode_audio and supports WAV/MP3/M4A/OGG/WebM cleanly).
+        audio_input, _, info_dict = load_audio(file_path=audio_path, target_sr=16000, normalize=False)
+        target_audio: Any = audio_input if (audio_input is not None and info_dict.get("is_valid")) else audio_path
+
+        kwargs: Dict[str, Any] = {
+            "task": "transcribe",
+            "beam_size": 1,
+            "vad_filter": True,
+        }
+        if target_lang is not None:
+            kwargs["language"] = target_lang
+        if init_prompt:
+            kwargs["initial_prompt"] = init_prompt
+
+        segments_iter, info = model.transcribe(target_audio, **kwargs)
+        kept = []
+        raw_segments = []
+        for seg in segments_iter:
+            txt = str(getattr(seg, "text", "") or "").strip()
+            no_speech = float(getattr(seg, "no_speech_prob", 0.0) or 0.0)
+            raw_segments.append({"text": txt, "no_speech_prob": no_speech})
+            if txt and no_speech < 0.85:
+                kept.append(txt)
+        transcript = unicodedata.normalize("NFC", " ".join(kept).strip())
+        detected_lang = str(getattr(info, "language", target_lang or "unknown") or "unknown")
+        logger.info(f"faster-whisper transcribed {len(transcript)} chars (lang={detected_lang}) from {audio_path}")
+        return {
+            "transcript": transcript if transcript else "[No speech detected]",
+            "language": detected_lang,
+            "segments": raw_segments,
+        }
+    except Exception as e:
+        logger.warning(f"faster-whisper transcription error: {e}")
+        return None
+
+
 def _transcribe_with_metadata_sync(audio_path: str) -> Dict[str, Any]:
     """Synchronous transcription returning transcript and detected language metadata."""
     if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 100:
@@ -157,6 +229,9 @@ def _transcribe_with_metadata_sync(audio_path: str) -> Dict[str, Any]:
                 "language": "en",
                 "segments": [],
             }
+        fw_res = _transcribe_via_faster_whisper(audio_path, target_lang, init_prompt)
+        if fw_res is not None:
+            return fw_res
         remote = _transcribe_via_remote_api(audio_path, target_lang, init_prompt)
         if remote is not None:
             return remote

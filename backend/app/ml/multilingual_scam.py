@@ -147,7 +147,7 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         # English action-directed credential extraction (does NOT fire on bare noun "OTP")
         (
             r"\b(?:provide|give(?:\s+me)?|share|tell(?:\s+me)?|read(?:\s+back)?|send|confirm|enter|verify|type)\s+"
-            r"(?:me\s+)?(?:your\s+)?(?:full\s+)?(?:6[- ]digit\s+)?(?:one[- ]time\s+password|otp|verification\s+code|"
+            r"(?:me\s+)?(?:(?:your|the|that|this)\s+)?(?:full\s+)?(?:6[- ]digit\s+)?(?:one[- ]time\s+password|otp|verification\s+code|"
             r"upi\s+pin|m-?pin|atm\s+pin|pin|cvv|password|passcode|credit\s+card|debit\s+card|card\s+number|"
             r"routing\s+number|bank\s+account(?:\s+number)?|social\s+security\s+number|ssn|aadhaar|pan\s+card)\b",
             0.88,
