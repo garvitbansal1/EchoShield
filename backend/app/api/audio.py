@@ -95,13 +95,11 @@ async def stream_audio_chunk(
     tmp_path = _save_temp_audio(audio_bytes, audio.filename)
 
     try:
+        # Run acoustic analysis first, then speech-to-text sequentially so NumPy/Librosa
+        # and CTranslate2/Whisper do not contend for CPU threads on long audio files.
+        deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
         if not transcript or not transcript.strip():
-            transcript, deepfake_result = await asyncio.gather(
-                transcribe_audio(tmp_path),
-                detect_deepfake(tmp_path, audio_bytes),
-            )
-        else:
-            deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
+            transcript = await transcribe_audio(tmp_path)
 
         if not transcript:
             transcript = "[Audio chunk received]"
@@ -208,13 +206,9 @@ async def analyze_uploaded_audio(
     tmp_path = _save_temp_audio(audio_bytes, audio.filename)
 
     try:
+        deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
         if not transcript or not transcript.strip():
-            transcript, deepfake_result = await asyncio.gather(
-                transcribe_audio(tmp_path),
-                detect_deepfake(tmp_path, audio_bytes),
-            )
-        else:
-            deepfake_result = await detect_deepfake(tmp_path, audio_bytes)
+            transcript = await transcribe_audio(tmp_path)
 
         if not transcript:
             transcript = "[Audio recording received - acoustic analysis processed]"

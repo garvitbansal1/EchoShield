@@ -244,6 +244,8 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
         (r"\b(?:you\s+will\s+be\s+arrested|warrant\s+(?:has\s+been\s+issued|out\s+for\s+your\s+arrest)|digital\s+arrest)\b", 0.92, "Legal Intimidation / Digital Arrest"),
         (r"\b(?:irs|internal\s+revenue\s+service|customs|narcotics|enforcement\s+directorate|cyber\s+crime|cbi)\b.{0,60}\b(?:arrest|warrant|case|lawsuit|legal\s+action|money\s+laundering|parcel|drugs|owe|debt)\b", 0.90, "Government / Police Impersonation"),
         (r"\b(?:police|federal\s+marshals?|officers?)\s+will\s+be\s+dispatched\b", 0.90, "Legal Intimidation"),
+        (r"\b(?:inspector|sub[- ]?inspector|police\s+officer|cbi\s+officer)\b.{0,45}\b(?:speaking|calling|police\s+(?:station|department)|case|complaint|file)\b", 0.85, "Government / Police Impersonation"),
+        (r"\b(?:have\s+to\s+go\s+to\s+jail|go\s+to\s+jail\s+for\s+a\s+long\s+time|sent\s+to\s+(?:jail|prison)|legal\s+action\s+against\s+you)\b", 0.88, "Legal Intimidation"),
         # Devanagari Hindi Police / CBI / ED / Customs / Digital Arrest
         (r"डिजिटल\s*अरेस्ट", 0.95, "Digital Arrest Scam (Hindi)"),
         (
@@ -288,7 +290,7 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
     ],
     "FINANCIAL_COERCION": [
         # English financial extraction
-        (r"\b(?:send\s+money\s+immediately|transfer\s+funds?\s+now|wire\s+transfer|zelle\s+payment|safe\s+wallet|safe\s+account)\b", 0.90, "Urgent Financial Coercion"),
+        (r"\b(?:send\s+money\s+immediately|you\s+(?:will|must|have\s+to)\s+send\s+(?:us\s+|me\s+)?money|send\s+(?:us\s+)?money\s+(?:today|urgently|right\s+now)|transfer\s+funds?\s+now|wire\s+transfer|zelle\s+payment|safe\s+wallet|safe\s+account)\b", 0.90, "Urgent Financial Coercion"),
         (r"\b(?:go\s+to\s+a\s+bitcoin\s+atm|(?:bitcoin|crypto)\s+(?:atm|kiosk|deposit)|withdraw\s+cash\s+and\s+deposit)\b", 0.95, "Cryptocurrency Extraction"),
         (r"\b(?:gift\s+card|google\s+play|itunes|apple\s+gift|target\s+card|steam\s+card)\s+(?:payment|pay|code)\b", 0.90, "Gift Card Demands"),
         # Devanagari Hindi financial coercion & UPI demands
@@ -353,8 +355,8 @@ _RAW_CATEGORY_PATTERNS: Dict[str, List[Tuple[str, float, str]]] = {
     ],
     "URGENCY_DEADLINE_PANIC": [
         # English
-        (r"\bdon'?t\s+hang\s+up\b", 0.75, "Call Retention Pressure"),
-        (r"\b(?:final\s+(?:notice|warning)|immediate\s+(?:action|payment)|last\s+chance|within\s+\d+\s+(?:minutes?|hours?))\b", 0.55, "Artificial Deadline / Urgency"),
+        (r"\b(?:don'?t|do\s+not)\s+(?:hang\s+up|cut\s+the\s+phone|disconnect(?:\s+the\s+call)?)\b", 0.78, "Call Retention Pressure"),
+        (r"\b(?:final\s+(?:notice|warning)|immediate\s+(?:action|payment)|last\s+chance|for\s+the\s+last\s+time|explain\s+(?:to\s+)?you\s+the\s+last\s+time|within\s+\d+\s+(?:minutes?|hours?))\b", 0.60, "Artificial Deadline / Urgency"),
         (r"\b(?:act\s+now|urgent\s+(?:action|matter))\b", 0.40, "Urgency Language"),
         # Devanagari Hindi
         (r"(?:फोन|कॉल)\s*(?:मत|नहीं|ना)\s*(?:काटना|काटें|काटिए(?:गा)?|रखना|रखिए(?:गा)?|डिसकनेक्ट\s*कर(?:ें|ना))", 0.80, "Call Retention Pressure (Hindi)"),

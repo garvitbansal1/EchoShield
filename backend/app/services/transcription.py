@@ -57,8 +57,14 @@ def _get_faster_model():
     if _FASTER_MODEL is None and FASTER_WHISPER_AVAILABLE:
         model_size = os.getenv("WHISPER_MODEL", "base")
         compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
-        logger.info(f"Loading faster-whisper model: {model_size} ({compute_type})")
-        _FASTER_MODEL = _FasterWhisperModel(model_size, device="cpu", compute_type=compute_type)
+        threads = int(os.getenv("WHISPER_CPU_THREADS", str(min(8, os.cpu_count() or 4))))
+        logger.info(f"Loading faster-whisper model: {model_size} ({compute_type}, threads={threads})")
+        _FASTER_MODEL = _FasterWhisperModel(
+            model_size,
+            device="cpu",
+            compute_type=compute_type,
+            cpu_threads=threads,
+        )
     return _FASTER_MODEL
 
 
@@ -181,15 +187,18 @@ def _transcribe_via_faster_whisper(
         audio_input, _, info_dict = load_audio(file_path=audio_path, target_sr=16000, normalize=False)
         target_audio: Any = audio_input if (audio_input is not None and info_dict.get("is_valid")) else audio_path
 
+        # Avoid bloated mixed-script initial_prompt on CPU base models (can trigger slow decoder loops);
+        # use task="translate" by default for faster-whisper so Hindi speech yields fast, clean English
+        # (and English speech stays verbatim) in ~8-20s on CPU rather than phonetic gibberish.
+        fw_task = os.getenv("FASTER_WHISPER_TASK", "translate").strip().lower() or "translate"
         kwargs: Dict[str, Any] = {
-            "task": "transcribe",
+            "task": fw_task,
             "beam_size": 1,
             "vad_filter": True,
+            "condition_on_previous_text": False,
         }
         if target_lang is not None:
             kwargs["language"] = target_lang
-        if init_prompt:
-            kwargs["initial_prompt"] = init_prompt
 
         segments_iter, info = model.transcribe(target_audio, **kwargs)
         kept = []

@@ -445,7 +445,7 @@ def _deepfake_detection_sync(audio_path: str, audio_bytes: bytes) -> Dict[str, A
             hop_duration=HOP_SECONDS,
             pad_short=(_MODEL_BACKEND != "ml_pkl"),
         )
-        max_windows = int(os.getenv("DEEPFAKE_MAX_WINDOWS", "32"))
+        max_windows = int(os.getenv("DEEPFAKE_MAX_WINDOWS", "10"))
         if len(segments) > max_windows > 0:
             step_indices = np.linspace(0, len(segments) - 1, max_windows, dtype=int)
             segments = [segments[int(i)] for i in step_indices]

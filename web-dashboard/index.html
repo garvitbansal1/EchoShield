@@ -2804,7 +2804,7 @@ function encodeFloat32WavBlob(samples, sampleRate = 16000, maxSeconds = 110) {
 let __echoShieldAsrPromise = null;
 async function transcribeAudioInBrowser(samples16k, onStatus) {
   if (!samples16k || samples16k.length < 1600) return '';
-  const sttSamples = samples16k.length > 16000 * 60 ? samples16k.subarray(0, 16000 * 60) : samples16k;
+  const sttSamples = samples16k.length > 16000 * 90 ? samples16k.subarray(0, 16000 * 90) : samples16k;
   if (!__echoShieldAsrPromise) {
     __echoShieldAsrPromise = (async () => {
       if (onStatus) onStatus('Loading quantized multilingual Whisper speech model (one-time browser cache)...');
@@ -2827,26 +2827,14 @@ async function transcribeAudioInBrowser(samples16k, onStatus) {
   }
   const transcriber = await __echoShieldAsrPromise;
   if (onStatus) onStatus('Transcribing uploaded Hindi / English audio in browser...');
-  let result = await transcriber(sttSamples, {
+  // Using task="translate" on Whisper-base produces clean English even for noisy Hindi phone audio
+  // while keeping spoken English verbatim, avoiding slow/garbled phonetic transliteration.
+  const result = await transcriber(sttSamples, {
     chunk_length_s: 30,
     stride_length_s: 5,
-    task: 'transcribe',
+    task: 'translate',
   });
-  let text = (result && result.text ? result.text : '').trim();
-  // Whisper-base occasionally renders spoken Hindi phonetically in Arabic/Urdu script on auto-detect;
-  // re-run explicitly in Hindi Devanagari when Arabic-block script is emitted.
-  if (text && /[\u0600-\u06FF]/.test(text)) {
-    if (onStatus) onStatus('Refining Devanagari Hindi transcript in browser...');
-    result = await transcriber(sttSamples, {
-      chunk_length_s: 30,
-      stride_length_s: 5,
-      language: 'hindi',
-      task: 'transcribe',
-    });
-    const hiText = (result && result.text ? result.text : '').trim();
-    if (hiText) text = hiText;
-  }
-  return text;
+  return (result && result.text ? result.text : '').trim();
 }
 
 async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumber, transcriptText = '', onStage) {
@@ -2870,7 +2858,7 @@ async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumbe
           method: 'POST',
           headers: tok ? { 'Authorization': `Bearer ${tok}` } : {},
           body: buildBody()
-        }, 55000);
+        }, 70000);
         lastStatus = res.status;
         if (res.ok) {
           return { ok: true, status: res.status, data: await res.json(), detail: '' };
@@ -2891,7 +2879,7 @@ async function postAnalyzeAudioWithRetry(uploadBlob, uploadFilename, callerNumbe
         }
       } catch (err) {
         lastErr = err && err.name === 'AbortError'
-          ? 'Backend analysis timed out (55s)'
+          ? 'Backend analysis timed out (70s)'
           : (err && err.message ? err.message : 'Network error reaching backend');
       }
     }
@@ -2986,9 +2974,9 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
     let uploadBlob = file;
     let uploadName = file.name;
     try {
-      decoded16k = await decodeAudioToMono16k(file, 75, 15000);
+      decoded16k = await decodeAudioToMono16k(file, 95, 15000);
       if (decoded16k && (ext !== 'wav' || file.size > 1500000)) {
-        uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 45);
+        uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 90);
         uploadName = `${callerNum || 'recording'}.wav`;
       }
     } catch (decodeErr) {
@@ -3025,7 +3013,7 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
       window.__serverHasStt = false;
       try {
         if (!decoded16k) {
-          decoded16k = await decodeAudioToMono16k(file, 75, 15000);
+          decoded16k = await decodeAudioToMono16k(file, 95, 15000);
         }
         if (decoded16k && decoded16k.length >= 1600) {
           const browserTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
