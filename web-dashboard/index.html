@@ -2801,34 +2801,132 @@ function encodeFloat32WavBlob(samples, sampleRate = 16000, maxSeconds = 110) {
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-let __echoShieldAsrPromise = null;
-async function transcribeAudioInBrowser(samples16k, onStatus) {
+let __echoShieldAsrWorker = null;
+let __echoShieldAsrJobId = 0;
+
+function _getAsrWorker() {
+  if (__echoShieldAsrWorker) return __echoShieldAsrWorker;
+  const workerSource = `
+    let asrPromise = null;
+    async function loadAsr(postProgress) {
+      if (!asrPromise) {
+        asrPromise = (async () => {
+          postProgress('Loading multilingual Whisper speech model in background...');
+          const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js');
+          env.allowLocalModels = false;
+          if (env.backends && env.backends.onnx && env.backends.onnx.wasm) {
+            env.backends.onnx.wasm.numThreads = 1;
+            env.backends.onnx.wasm.proxy = false;
+          }
+          return pipeline('automatic-speech-recognition', 'Xenova/whisper-base', {
+            quantized: true,
+            progress_callback: (info) => {
+              if (info && info.status === 'progress' && typeof info.progress === 'number') {
+                const pct = Math.round(info.progress);
+                const fname = info.file ? info.file.split('/').pop() : 'model';
+                postProgress(\`Downloading speech model (\${fname}): \${pct}%\`);
+              }
+            },
+          });
+        })().catch((err) => {
+          asrPromise = null;
+          throw err;
+        });
+      }
+      return asrPromise;
+    }
+
+    self.onmessage = async (event) => {
+      const { id, samples } = event.data || {};
+      const postProgress = (message) => self.postMessage({ type: 'progress', id, message });
+      try {
+        const transcriber = await loadAsr(postProgress);
+        postProgress('Transcribing Hindi / English speech in background...');
+        const result = await transcriber(samples, {
+          chunk_length_s: 25,
+          stride_length_s: 4,
+          task: 'translate',
+          condition_on_previous_text: false,
+          no_repeat_ngram_size: 3,
+        });
+        const text = (result && result.text ? result.text : '').trim();
+        self.postMessage({ type: 'done', id, text });
+      } catch (err) {
+        self.postMessage({ type: 'error', id, error: (err && err.message) ? err.message : 'Worker STT failed' });
+      }
+    };
+  `;
+  const blobUrl = URL.createObjectURL(new Blob([workerSource], { type: 'application/javascript' }));
+  const worker = new Worker(blobUrl, { type: 'module' });
+  URL.revokeObjectURL(blobUrl);
+  __echoShieldAsrWorker = worker;
+  return worker;
+}
+
+async function transcribeAudioInBrowser(samples16k, onStatus, timeoutMs = 80000) {
   if (!samples16k || samples16k.length < 1600) return '';
   const sttSamples = samples16k.length > 16000 * 90 ? samples16k.subarray(0, 16000 * 90) : samples16k;
-  if (!__echoShieldAsrPromise) {
-    __echoShieldAsrPromise = (async () => {
-      if (onStatus) onStatus('Loading quantized multilingual Whisper speech model (one-time browser cache)...');
-      const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js');
-      env.allowLocalModels = false;
-      return pipeline('automatic-speech-recognition', 'Xenova/whisper-base', {
-        quantized: true,
-        progress_callback: (info) => {
-          if (onStatus && info && info.status === 'progress' && typeof info.progress === 'number') {
-            const pct = Math.round(info.progress);
-            const fname = info.file ? info.file.split('/').pop() : 'model';
-            onStatus(`Downloading speech model (${fname}): ${pct}%`);
-          }
-        },
-      });
-    })().catch(err => {
-      __echoShieldAsrPromise = null;
-      throw err;
+
+  if (typeof Worker !== 'undefined') {
+    const worker = _getAsrWorker();
+    const jobId = ++__echoShieldAsrJobId;
+    const payload = new Float32Array(sttSamples);
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        worker.removeEventListener('message', onMessage);
+        worker.removeEventListener('error', onError);
+      };
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        try { worker.terminate(); } catch (e) {}
+        if (__echoShieldAsrWorker === worker) __echoShieldAsrWorker = null;
+        reject(new Error(`Browser transcription timed out after ${Math.round(timeoutMs / 1000)}s`));
+      }, timeoutMs);
+
+      const onMessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.id !== jobId) return;
+        if (msg.type === 'progress') {
+          if (onStatus && msg.message) onStatus(msg.message);
+        } else if (msg.type === 'done') {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          resolve(msg.text || '');
+        } else if (msg.type === 'error') {
+          if (finished) return;
+          finished = true;
+          cleanup();
+          reject(new Error(msg.error || 'Background speech transcription failed'));
+        }
+      };
+
+      const onError = (err) => {
+        if (finished) return;
+        finished = true;
+        cleanup();
+        try { worker.terminate(); } catch (e) {}
+        if (__echoShieldAsrWorker === worker) __echoShieldAsrWorker = null;
+        reject(new Error((err && err.message) || 'Speech worker error'));
+      };
+
+      worker.addEventListener('message', onMessage);
+      worker.addEventListener('error', onError);
+      if (onStatus) onStatus('Starting background Hindi / English speech engine...');
+      worker.postMessage({ id: jobId, samples: payload }, [payload.buffer]);
     });
   }
-  const transcriber = await __echoShieldAsrPromise;
+
+  // Fallback for environments without Web Workers
+  if (onStatus) onStatus('Loading quantized multilingual Whisper speech model...');
+  const { pipeline, env } = await import('https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2/dist/transformers.min.js');
+  env.allowLocalModels = false;
+  const transcriber = await pipeline('automatic-speech-recognition', 'Xenova/whisper-base', { quantized: true });
   if (onStatus) onStatus('Transcribing uploaded Hindi / English audio in browser...');
-  // Using task="translate" on Whisper-base produces clean English even for noisy Hindi phone audio
-  // while keeping spoken English verbatim, avoiding slow/garbled phonetic transliteration.
   const result = await transcriber(sttSamples, {
     chunk_length_s: 25,
     stride_length_s: 4,
@@ -2976,7 +3074,7 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
     let uploadBlob = file;
     let uploadName = file.name;
     try {
-      decoded16k = await decodeAudioToMono16k(file, 95, 15000);
+      decoded16k = await decodeAudioToMono16k(file, 95, 20000);
       if (decoded16k && (ext !== 'wav' || file.size > 1500000)) {
         uploadBlob = encodeFloat32WavBlob(decoded16k, 16000, 90);
         uploadName = `${callerNum || 'recording'}.wav`;
@@ -3015,12 +3113,17 @@ async function handleAudioFileUpload(files, source = 'dashboard') {
       window.__serverHasStt = false;
       try {
         if (!decoded16k) {
-          decoded16k = await decodeAudioToMono16k(file, 95, 15000);
+          decoded16k = await decodeAudioToMono16k(file, 95, 20000);
         }
         if (decoded16k && decoded16k.length >= 1600) {
+          updateUploadProgress(
+            '🎙️ TRANSCRIBING CALL AUDIO...',
+            'Starting background Hindi / English speech engine...',
+            '<span class="spinner"></span> TRANSCRIBING...'
+          );
           const browserTranscript = await transcribeAudioInBrowser(decoded16k, (msg) => {
             updateUploadProgress('🎙️ TRANSCRIBING CALL AUDIO...', msg, '<span class="spinner"></span> TRANSCRIBING...');
-          });
+          }, 80000);
           if (browserTranscript && !isTranscriptMissingOrPlaceholder(browserTranscript)) {
             const analyzeBox = document.getElementById('analyze-input');
             if (source === 'analyzer' && analyzeBox) {
@@ -3193,11 +3296,11 @@ async function sendLiveAudio(audioBlob) {
 
   // Attempt 1: Standard audio analysis endpoint
   try {
-    const res = await fetch(`${API_BASE}/analyze-audio`, {
+    const res = await fetchWithTimeout(`${API_BASE}/analyze-audio`, {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${currentToken}` },
       body: formData
-    });
+    }, 45000);
     if (res.ok) {
       finalData = await res.json();
     }
@@ -3208,11 +3311,11 @@ async function sendLiveAudio(audioBlob) {
   // Attempt 2: Direct /api/analyze-audio endpoint (useful in some Vercel rewrite setups)
   if (!finalData) {
     try {
-      const altRes = await fetch(`${API_BASE}/api/analyze-audio`, {
+      const altRes = await fetchWithTimeout(`${API_BASE}/api/analyze-audio`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${currentToken}` },
         body: formData
-      });
+      }, 45000);
       if (altRes.ok) {
         finalData = await altRes.json();
       }
@@ -3224,19 +3327,19 @@ async function sendLiveAudio(audioBlob) {
   // Attempt 3: Fallback to text analysis with the captured spoken transcript
   if (!finalData && spokenText) {
     try {
-      const textRes = await fetch(`${API_BASE}/analyze`, {
+      const textRes = await fetchWithTimeout(`${API_BASE}/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${currentToken}` },
         body: JSON.stringify({ transcript: spokenText })
-      });
+      }, 20000);
       if (textRes.ok) {
         finalData = await textRes.json();
       } else {
-        const altTextRes = await fetch(`${API_BASE}/api/analyze`, {
+        const altTextRes = await fetchWithTimeout(`${API_BASE}/api/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${currentToken}` },
           body: JSON.stringify({ transcript: spokenText })
-        });
+        }, 20000);
         if (altTextRes.ok) {
           finalData = await altTextRes.json();
         }
@@ -3696,62 +3799,65 @@ async function runVoiceAuthenticityAnalysis() {
   let resultData = null;
   const currentToken = token || localStorage.getItem('echoshield_token');
 
-  // Attempt 1: POST /detect-voice
   try {
-    const res = await fetch(`${API_BASE}/detect-voice`, {
-      method: 'POST',
-      headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
-      body: formData
-    });
-    if (res.ok) {
-      resultData = await res.json();
-    }
-  } catch (err) {
-    console.warn("Primary /detect-voice attempt failed:", err);
-  }
-
-  // Attempt 2: POST /api/detect-voice
-  if (!resultData) {
+    // Attempt 1: POST /detect-voice
     try {
-      const altRes = await fetch(`${API_BASE}/api/detect-voice`, {
+      const res = await fetchWithTimeout(`${API_BASE}/detect-voice`, {
         method: 'POST',
         headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
         body: formData
-      });
-      if (altRes.ok) {
-        resultData = await altRes.json();
+      }, 45000);
+      if (res.ok) {
+        resultData = await res.json();
       }
     } catch (err) {
-      console.warn("Alternate /api/detect-voice attempt failed:", err);
+      console.warn("Primary /detect-voice attempt failed:", err);
     }
-  }
 
-  // Fallback: autonomous client evaluation if network offline
-  if (!resultData) {
-    const isAi = selectedVoiceType === 'ai_clone';
-    const isPr = selectedVoiceType === 'robocall';
-    const aiPct = isAi ? 91.5 : (isPr ? 18.0 : 4.5);
-    const prPct = isPr ? 88.0 : (isAi ? 12.0 : 3.0);
-    const humanPct = Math.max(0, 100 - Math.max(aiPct, prPct));
-    const vType = isAi ? 'AI_GENERATED' : (isPr ? 'PRE_RECORDED' : 'NATURAL_HUMAN');
-    resultData = {
-      is_ai_generated: isAi,
-      is_pre_recorded: isPr,
-      voice_type: vType,
-      ai_voice_percentage: aiPct,
-      pre_recorded_percentage: prPct,
-      human_authenticity_percentage: humanPct,
-      voice_verdict: isAi ? "Likely AI-Generated Voice (92% synthetic confidence)" : (isPr ? "Pre-Recorded Automated Robocall (88% automated confidence)" : "Authentic Natural Human Voice (96% natural confidence)"),
-      acoustic_markers: isAi ? ["Unnatural energy consistency", "Spectral flatness discontinuity", "Synthetic harmonic alignment"] : (isPr ? ["Telephony 3.8kHz lowpass attenuation", "Noise-gated silence windows", "Pre-rendered broadcast rhythm"] : ["Organic pitch modulation", "Natural vocal prosody", "Acoustic room ambience"]),
-      duration_seconds: 2.5,
-      sample_rate: 16000,
-      details: { rms_variance: isAi ? 0.00045 : 0.0032, spectral_flatness: isAi ? 0.28 : 0.08 }
-    };
-  }
+    // Attempt 2: POST /api/detect-voice
+    if (!resultData) {
+      try {
+        const altRes = await fetchWithTimeout(`${API_BASE}/api/detect-voice`, {
+          method: 'POST',
+          headers: currentToken ? { 'Authorization': `Bearer ${currentToken}` } : {},
+          body: formData
+        }, 45000);
+        if (altRes.ok) {
+          resultData = await altRes.json();
+        }
+      } catch (err) {
+        console.warn("Alternate /api/detect-voice attempt failed:", err);
+      }
+    }
 
-  renderVoiceResult(resultData);
-  btn.disabled = false;
-  btn.innerHTML = '⚡ TEST VOICE AUTHENTICITY & AI %';
+    // Fallback: autonomous client evaluation if network offline
+    if (!resultData) {
+      const isAi = selectedVoiceType === 'ai_clone';
+      const isPr = selectedVoiceType === 'robocall';
+      const aiPct = isAi ? 91.5 : (isPr ? 18.0 : 4.5);
+      const prPct = isPr ? 88.0 : (isAi ? 12.0 : 3.0);
+      const humanPct = Math.max(0, 100 - Math.max(aiPct, prPct));
+      const vType = isAi ? 'AI_GENERATED' : (isPr ? 'PRE_RECORDED' : 'NATURAL_HUMAN');
+      resultData = {
+        is_ai_generated: isAi,
+        is_pre_recorded: isPr,
+        voice_type: vType,
+        ai_voice_percentage: aiPct,
+        pre_recorded_percentage: prPct,
+        human_authenticity_percentage: humanPct,
+        voice_verdict: isAi ? "Likely AI-Generated Voice (92% synthetic confidence)" : (isPr ? "Pre-Recorded Automated Robocall (88% automated confidence)" : "Authentic Natural Human Voice (96% natural confidence)"),
+        acoustic_markers: isAi ? ["Unnatural energy consistency", "Spectral flatness discontinuity", "Synthetic harmonic alignment"] : (isPr ? ["Telephony 3.8kHz lowpass attenuation", "Noise-gated silence windows", "Pre-rendered broadcast rhythm"] : ["Organic pitch modulation", "Natural vocal prosody", "Acoustic room ambience"]),
+        duration_seconds: 2.5,
+        sample_rate: 16000,
+        details: { rms_variance: isAi ? 0.00045 : 0.0032, spectral_flatness: isAi ? 0.28 : 0.08 }
+      };
+    }
+
+    renderVoiceResult(resultData);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = '⚡ TEST VOICE AUTHENTICITY & AI %';
+  }
 }
 
 function renderVoiceResult(data) {
