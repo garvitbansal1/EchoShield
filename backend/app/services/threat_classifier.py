@@ -71,29 +71,34 @@ def classify_threat(
 
     if combined >= 0.80:
         level = ThreatLevel.CRITICAL
+        classification = "Critical"
         alert_required = True
         factors.append("CRITICAL THREAT: Immediate interception or caller disconnection advised")
     elif combined >= 0.55:
         level = ThreatLevel.HIGH
+        classification = "High Risk"
         alert_required = True
         factors.append("HIGH RISK: Likely fraudulent call. Caution and verification advised")
     elif combined >= 0.35:
         level = ThreatLevel.MEDIUM
+        classification = "Suspicious"
         alert_required = False
         factors.append("MEDIUM: Suspicious indicators present. Proceed with caution")
     else:
         level = ThreatLevel.LOW
+        classification = "Normal"
         alert_required = False
         factors.append("LOW: Standard conversational dialogue without imminent risk")
 
     logger.info(
         f"Threat classification: combined={combined:.3f}, scam={scam_score:.3f}, "
-        f"level={level}, alert={alert_required}, voice_status={voice_status}"
+        f"level={level}, classification={classification}, alert={alert_required}, voice_status={voice_status}"
     )
 
     return {
         "overall_score": combined,
         "threat_level": level,
+        "scam_classification": classification,
         "alert_required": alert_required,
         "threat_factors": factors,
         "scam_language_score": scam_score,

@@ -221,6 +221,31 @@ class TestAPIEndpoints(unittest.TestCase):
             else:
                 os.environ.pop("DEEPFAKE_MODEL_PATH", None)
 
+    def test_analyze_hindi_scam_and_benign_otp(self):
+        """POST /analyze must detect Hindi/Hinglish scams and spare benign OTP mentions."""
+        headers = self._get_auth_headers()
+
+        hindi_scam = (
+            "मैं सीबीआई अधिकारी बोल रहा हूँ, आपके खिलाफ अरेस्ट वारंट है। "
+            "फोन मत काटना, तुरंत अपना ओटीपी और आधार नंबर बताइए वरना बैंक अकाउंट ब्लॉक हो जाएगा।"
+        )
+        res_scam = self.client.post("/analyze", json={"transcript": hindi_scam}, headers=headers)
+        self.assertEqual(res_scam.status_code, 200)
+        scam_data = res_scam.json()
+        self.assertIn(scam_data["threat_level"], ("HIGH", "CRITICAL"))
+        self.assertIn(scam_data["scam_classification"], ("High Risk", "Critical"))
+        self.assertTrue(scam_data["alert_required"])
+        self.assertIn("hi", scam_data["detected_languages"])
+        self.assertIn("urgency_breakdown", scam_data)
+
+        benign_otp = "Never share your OTP or UPI PIN with anyone claiming to be from the bank."
+        res_benign = self.client.post("/analyze", json={"transcript": benign_otp}, headers=headers)
+        self.assertEqual(res_benign.status_code, 200)
+        benign_data = res_benign.json()
+        self.assertEqual(benign_data["threat_level"], "LOW")
+        self.assertEqual(benign_data["scam_classification"], "Normal")
+        self.assertFalse(benign_data["alert_required"])
+
 
 if __name__ == "__main__":
     unittest.main()

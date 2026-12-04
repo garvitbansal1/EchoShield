@@ -62,6 +62,9 @@ class ThreatResult(BaseModel):
     urgency_phrases_found: List[str]
     overall_threat_score: float
     scam_language_score: float = 0.0
+    scam_classification: str = "Normal"
+    detected_languages: List[str] = Field(default_factory=list)
+    urgency_breakdown: dict = Field(default_factory=dict)
     voice_authenticity_status: str = "unverified"
     threat_level: ThreatLevel
     negotiator_strategy: str

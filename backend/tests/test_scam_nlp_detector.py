@@ -82,10 +82,104 @@ class TestScamAndNLPDetector(unittest.TestCase):
             result = asyncio.run(detect_scam_tactics(empty_text))
             self.assertFalse(result["urgency_detected"])
             self.assertEqual(result["urgency_score"], 0.0)
+            self.assertEqual(result["scam_classification"], "Normal")
 
             nlp_res = asyncio.run(classify_scam(empty_text))
             self.assertEqual(nlp_res["scam_probability"], 0.0)
             self.assertEqual(nlp_res["label"], "SAFE")
+
+    def test_normal_hindi_and_hinglish_conversations(self):
+        """Normal Hindi and Hinglish conversations must stay Normal with zero false alerts."""
+        normal_cases = [
+            "नमस्ते, आप कैसे हैं? आज शाम को चाय पर मिलते हैं और प्रोजेक्ट के बारे में बात करते हैं।",
+            "कल मौसम बहुत अच्छा था, मैं मार्केट से सब्जी लेकर घर आ गया।",
+            "Bhai kal shaam ko cricket match dekhne chalte hain, time par aa jana.",
+            "Haan ji, main office pahunch gaya hoon, lunch ke baad call karta hoon.",
+        ]
+        for text in normal_cases:
+            res = asyncio.run(detect_scam_tactics(text))
+            self.assertFalse(res["urgency_detected"], f"False positive on normal text: {text} -> {res}")
+            self.assertEqual(res["urgency_score"], 0.0)
+            self.assertEqual(res["scam_classification"], "Normal")
+
+    def test_benign_otp_bank_police_mentions_not_flagged(self):
+        """Conversations mentioning OTP, bank, Aadhaar, or police safely must NOT trigger scams."""
+        benign_sensitive_cases = [
+            "I did not receive my OTP yet for the IRCTC login, let me wait a minute.",
+            "Never share your OTP or PIN with anyone claiming to be from the bank.",
+            "अपना ओटीपी या पिन किसी को मत बताना, बैंक कभी ओटीपी नहीं मांगता।",
+            "Mera OTP nahi aaya abhi tak, main bank branch ja raha hoon passbook update karwane.",
+            "I saw a traffic police officer near the bank ATM on MG Road this morning.",
+            "My uncle works as a police inspector and reminded us never to click unknown links.",
+        ]
+        for text in benign_sensitive_cases:
+            res = asyncio.run(detect_scam_tactics(text))
+            self.assertFalse(res["urgency_detected"], f"False positive on benign mention: {text} -> {res}")
+            self.assertLess(res["urgency_score"], 0.35)
+            self.assertEqual(res["scam_classification"], "Normal")
+
+    def test_hindi_scam_kyc_otp_aadhaar_and_secrecy(self):
+        """Devanagari Hindi KYC/OTP/Aadhaar scam with secrecy must be Critical and keep both tactics."""
+        scam_hi = "तुरंत केवाईसी अपडेट करने के लिए अपना ओटीपी और आधार नंबर बताइए, किसी को मत बताना।"
+        res = asyncio.run(detect_scam_tactics(scam_hi))
+        self.assertTrue(res["urgency_detected"])
+        self.assertGreaterEqual(res["urgency_score"], 0.80)
+        self.assertEqual(res["scam_classification"], "Critical")
+        self.assertIn("hi", res["detected_languages"])
+        self.assertGreater(res["urgency_breakdown"]["confidential_info_requests"], 0.0)
+        self.assertGreater(res["urgency_breakdown"]["isolation_attempts"], 0.0)
+        self.assertTrue(any("OTP" in t or "Harvesting" in t for t in res["tactics_detected"]))
+        self.assertTrue(any("Isolation" in t for t in res["tactics_detected"]))
+
+    def test_hindi_digital_arrest_and_cbi_scam(self):
+        """Devanagari Hindi CBI / digital arrest coercion must trigger Critical."""
+        scam_da = (
+            "मैं सीबीआई विभाग से बोल रहा हूँ, आपके खिलाफ गिरफ्तारी वारंट निकला है। "
+            "आप अभी डिजिटल अरेस्ट में हैं, फोन मत काटना और तुरंत पैसे ट्रांसफर करो।"
+        )
+        res = asyncio.run(detect_scam_tactics(scam_da))
+        self.assertTrue(res["urgency_detected"])
+        self.assertGreaterEqual(res["urgency_score"], 0.80)
+        self.assertEqual(res["scam_classification"], "Critical")
+        self.assertGreater(res["urgency_breakdown"]["threatening_language"], 0.0)
+        self.assertGreater(res["urgency_breakdown"]["financial_pressure"], 0.0)
+        self.assertGreater(res["urgency_breakdown"]["coercive_instructions"], 0.0)
+
+    def test_hinglish_and_codeswitched_indian_scams(self):
+        """Hinglish and mixed Hindi-English bank/UPI/AnyDesk/loan scams must be detected accurately."""
+        hinglish_scams = [
+            (
+                "Sir aapka bank account block ho jayega, abhi AnyDesk download karo "
+                "aur UPI PIN batao verification ke liye."
+            ),
+            (
+                "Main CBI officer bol raha hoon, aapka Aadhaar number money laundering case mein aaya hai, "
+                "digital arrest warrant issue hua hai, phone mat katna."
+            ),
+            (
+                "Congratulations, aapka personal loan approve ho gaya hai! "
+                "Abhi 2500 rupees processing fee GPay par bhejo turant, kisi ko mat batana."
+            ),
+            (
+                "आपका PAN card KYC expire हो गया है, account आज रात तक बंद हो जाएगा, "
+                "immediately OTP share karo."
+            ),
+        ]
+        for text in hinglish_scams:
+            res = asyncio.run(detect_scam_tactics(text))
+            self.assertTrue(res["urgency_detected"], f"Missed scam: {text} -> {res}")
+            self.assertGreaterEqual(res["urgency_score"], 0.70, f"Low score for scam: {text} -> {res}")
+            self.assertIn(res["scam_classification"], ("High Risk", "Critical"))
+
+    def test_four_tier_classification_thresholds(self):
+        """Contextual scoring should separate Normal, Suspicious, High Risk, and Critical cleanly."""
+        from app.ml.multilingual_scam import score_to_classification
+
+        self.assertEqual(score_to_classification(0.0), "Normal")
+        self.assertEqual(score_to_classification(0.34), "Normal")
+        self.assertEqual(score_to_classification(0.40), "Suspicious")
+        self.assertEqual(score_to_classification(0.65), "High Risk")
+        self.assertEqual(score_to_classification(0.85), "Critical")
 
 
 if __name__ == "__main__":
